@@ -15,7 +15,7 @@ LDFLAGS    := -X $(MODULE)/config.DefaultClientID=$(CLIENT_ID) \
               -X $(MODULE)/config.DefaultRegion=$(REGION) \
               -X main.version=$(VERSION)
 
-.PHONY: build install run clean check web
+.PHONY: build build-linux-arm64 install run clean check web
 
 # Build the React/MUI web UI into server/webdist. The whole server/webdist/
 # tree is gitignored build output; the `-tags embed_ui` builds below embed it
@@ -29,6 +29,11 @@ web:
 build: web
 	@[ -n "$(CLIENT_ID)" ] || (echo "ERROR: CLIENT_ID is not set. See Makefile header." && exit 1)
 	go build -tags embed_ui -ldflags "$(LDFLAGS)" -o fusiondatacli .
+
+# Cross-compile a static Linux aarch64 binary (e.g. Raspberry Pi, ARM servers).
+build-linux-arm64: web
+	@[ -n "$(CLIENT_ID)" ] || (echo "ERROR: CLIENT_ID is not set. See Makefile header." && exit 1)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags embed_ui -ldflags "$(LDFLAGS)" -o fusiondatacli-linux-arm64 .
 
 install: web
 	@[ -n "$(CLIENT_ID)" ] || (echo "ERROR: CLIENT_ID is not set. See Makefile header." && exit 1)
@@ -47,7 +52,7 @@ dev:
 	go build -o fusiondatacli .
 
 clean:
-	rm -f fusiondatacli
+	rm -f fusiondatacli fusiondatacli-linux-arm64
 
 check:
 	go vet ./...
