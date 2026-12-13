@@ -636,6 +636,45 @@ The UI consumes this in `handleItemLocation` to: (1) verify the hub matches the 
 
 ---
 
+## Web UI Queries
+
+These two are used only by the `-server` web UI ([`web-server.md`](web-server.md)). Both take a design's root model id: from `ClassifyContents`, or `ItemDetails.RootModelID`.
+
+### GetThumbnail — details-panel thumbnail
+
+```graphql
+query GetThumbnail($modelId: ID!) {
+  model(modelId: $modelId) {
+    thumbnail { status signedUrl }
+  }
+}
+```
+
+APS generates thumbnails on demand, so the first call may answer `PENDING` with no URL; callers poll until `SUCCESS` or `FAILED`. An empty or absent status is reported as `FAILED`, so a poller never waits for a thumbnail that will not come. `FetchThumbnailImage` downloads the signed URL **without** the bearer token (the signature is the authorisation), capped at 8 MiB.
+
+### GetPhysicalProperties — Properties tab
+
+```graphql
+query GetPhysicalProperties($modelId: ID!) {
+  model(modelId: $modelId) {
+    physicalProperties {
+      status
+      area    { displayValue definition { units { name } } }
+      volume  { displayValue definition { units { name } } }
+      mass    { displayValue definition { units { name } } }
+      density { displayValue definition { units { name } } }
+      boundingBox {
+        length { displayValue definition { units { name } } }
+        width  { displayValue definition { units { name } } }
+        height { displayValue definition { units { name } } }
+      }
+    }
+  }
+}
+```
+
+Computed asynchronously like thumbnails: poll while the status is not `COMPLETED`. A null `physicalProperties` (no geometry) is reported as `FAILED`.
+
 ## Timestamp Parsing
 
 The API returns timestamps in ISO-8601 format. Two formats are handled:

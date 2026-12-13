@@ -141,7 +141,7 @@ It signs in (reusing the terminal UI's cached login), serves the web UI and a JS
 | `-no-browser` | Do not open the browser; for headless hosts and services. |
 | `-dev` | Proxy the UI to the Vite dev server (`cd web && npm run dev`) for hot reload. |
 
-The UI is built into the binary by `make build`, which needs Node/npm. `make build-linux-arm64` cross-compiles the same for Linux aarch64.
+The UI is built into the binary by `make build`, which needs Node/npm. `make build-linux-arm64` cross-compiles the same for Linux aarch64. See [`docs/web-server.md`](docs/web-server.md) for the JSON API, building and UI development.
 
 ### Non-US hubs
 
@@ -169,7 +169,7 @@ Press `→` on any design to open the details panel. It shows:
 
 ## Building from source
 
-Requires Go 1.22+.
+Requires Go 1.22+, and Node/npm for the web UI that `make build` embeds.
 
 ```sh
 git clone https://github.com/schneik80/FusionDataCLI
@@ -196,11 +196,18 @@ make dev
 APS_CLIENT_ID=your-client-id ./fusiondatacli
 ```
 
+**Linux aarch64** (static, with the web UI):
+
+```sh
+make build-linux-arm64      # writes fusiondatacli-linux-arm64
+```
+
 ## Documentation
 
 | Doc | What it covers |
 |---|---|
 | [`docs/navigation.md`](docs/navigation.md) | Three-column browser, details-pane tabs, Show in Location, mouse, themes |
+| [`docs/web-server.md`](docs/web-server.md) | The `-server` web UI: running it, flags, browser opening, security, JSON API, building, UI development |
 | [`docs/api.md`](docs/api.md) | APS Manufacturing Data Model GraphQL queries, retry behaviour, debug logging |
 | [`docs/mfgdm-report.md`](docs/mfgdm-report.md) | The `-mfgdm-report` hub audit: flags, findings, accuracy and throttling |
 | [`docs/cost-watch.md`](docs/cost-watch.md) | The `-cost-watch` demo: watch a project and write an Estimated Cost to each saved design |

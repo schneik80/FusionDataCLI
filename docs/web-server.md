@@ -1,0 +1,175 @@
+# Web UI and server (`-server`)
+
+`fusiondatacli -server` runs an HTTP server in place of the terminal UI. It serves a React + MUI web app and the JSON API behind it, so anyone on the network can browse the hub in a web browser through one shared Autodesk login.
+
+The server reuses the same `api`, `auth`, `config` and `pins` packages as the terminal UI. It has no dependency on the terminal UI code.
+
+---
+
+## Running it
+
+```sh
+fusiondatacli -server
+```
+
+On start, the server:
+
+1. **Signs in.** It reuses the terminal UI's cached login (`~/.config/fusiondatacli/tokens.json`), refreshing it if it has expired. With no usable login it opens the Autodesk sign-in page once, before serving. It never asks again while running. If the refresh token lapses mid-run, API calls return HTTP 401 and the server must be restarted.
+2. **Binds** `0.0.0.0:8080`, or the port saved from the Settings dialog, or `-addr`.
+3. **Logs** the URLs it is reachable at: `localhost` and each LAN IPv4 address.
+4. **Opens the web UI** in the default system browser at `http://localhost:<port>/`, once the port is accepting connections.
+
+Stop it with Ctrl+C. In-flight requests get up to 10 seconds to finish.
+
+### Flags
+
+| Flag | Default | Effect |
+|---|---|---|
+| `-server` | off | Run the HTTP server instead of the terminal UI. |
+| `-addr host:port` | `0.0.0.0:8080` | Bind address. When given, it is authoritative and the port cannot be changed from the Settings dialog. |
+| `-no-browser` | off | Do not open the browser. Use it on headless hosts and when running as a service. |
+| `-dev` | off | Proxy the web UI to the Vite dev server for hot reload. See [Developing the UI](#developing-the-ui). |
+
+### Opening the browser
+
+The browser is opened with `open` (macOS), `rundll32 url.dll,FileProtocolHandler` (Windows) or `xdg-open` (Linux). The server opens it only after the first successful bind. A port change from Settings rebinds without opening another tab.
+
+The server waits for the opener's exit status. When it fails, the server logs a warning that carries the URL and keeps serving:
+
+```
+level=WARN msg="could not open the browser; open the URL by hand" url=http://localhost:8080/ err="exit status 3" …
+```
+
+On Linux the usual cause is a process with no desktop session: no `DISPLAY` or `WAYLAND_DISPLAY`, as over SSH or from a service. `xdg-open` then finds no browser and exits with status 3. Use `-no-browser` there.
+
+### Security
+
+There is **no access control**. Anyone who can reach the port browses the hub as the server's Autodesk account. Bound to a non-loopback address, the server logs a warning saying so at every start. To keep it on the local machine, bind loopback:
+
+```sh
+fusiondatacli -server -addr 127.0.0.1:8080
+```
+
+### Changing the port
+
+When `-addr` is not given and `-dev` is off, the Settings dialog can change the listen port (1024–65535). The port is saved to `~/.config/fusiondatacli/server.json`. The server drains the current listener and rebinds on the new port without restarting the process; the browser must reconnect on the new port. If the new port cannot be bound, the server reverts the saved port and keeps serving on the old one.
+
+---
+
+## The web UI
+
+- **Layout:** a header, a navigation rail (Hubs, Pins, Settings), a breadcrumb bar, and three columns: Projects, Contents, Details.
+- **Themes:** light and dark; the default follows the system and the choice is kept in the browser.
+- **Pins:** per hub, shared with the terminal UI through the same `pins-<hubID>.json` files.
+- **Details panel:** the item's metadata and thumbnail, and these tabs:
+
+| Tab | Shown for | Source |
+|---|---|---|
+| History | every item | `GetItemDetails` |
+| Properties | designs, configured designs | `GetPhysicalProperties`: area, volume, mass, density, bounding box |
+| Uses | designs, drawings | `GetOccurrences` (direct children) or `GetDrawingSource` |
+| Where Used | designs | `GetWhereUsed`: direct parents; a row that could not be checked is marked *unconfirmed* |
+| Drawings | designs | `GetDrawingsForDesign` |
+
+Clicking a row in Uses, Where Used or Drawings navigates to that document: the server resolves its project and folder path with `GetItemLocation`.
+
+Fusion open/insert and STEP download are not available in the web UI. Their endpoints return 501.
+
+### Assembly and part tags
+
+Item lists arrive without model ids or assembly/part tags. Those cost query points per row; see [throttling.md](throttling.md). Once a folder's list has loaded, the browser requests its tags one page at a time (`GET /api/items/classify`, up to 50 designs a page) until the folder is done. Each page also returns the designs' root model ids. Until then, the details panel takes the model id from the item details.
+
+The classify requests are background work (`api.Background`). They wait while the minute's points are mostly spent, so navigation keeps priority.
+
+### Thumbnails
+
+Thumbnails are generated by APS on demand. The browser polls `GET /api/items/thumbnail` every 2 seconds while the status is `PENDING`, and gives up after 30 seconds.
+
+The image itself is served same-origin by `GET /api/items/thumbnail/image`. The browser never receives the signed APS URL, and the token is never sent to it: signed URLs carry their own authorisation.
+
+The server caches thumbnails in memory, keyed by model id and shared by every browser: up to 512 entries, with signed URLs reused for 10 minutes. Once a status turns `SUCCESS` the image bytes are fetched in the background, so they are usually cached by the time the browser asks.
+
+---
+
+## JSON API
+
+Every endpoint is under `/api` and answers JSON. Ids are GraphQL URNs containing `:` and `/`, so they are always query parameters, never path segments. Errors are `{"error": "…"}` with an HTTP status. Each upstream call has a 30-second timeout; classify pages have 90 seconds, because they may wait out a throttle pause.
+
+| Method | Path | Parameters | Calls |
+|---|---|---|---|
+| GET | `/api/meta` | — | version, region, port, whether the port is configurable |
+| GET | `/api/hubs` | — | `GetHubs` |
+| GET | `/api/projects` | `hubId` | `GetProjects` |
+| GET | `/api/projects/contents` | `projectId` | `GetFolders` + `GetProjectItems`, returns `{folders, items}` |
+| GET | `/api/folders/contents` | `hubId`, `folderId` | `GetSubFolders` + `GetItems`, folders first |
+| GET | `/api/items/details` | `hubId`, `itemId` | `GetItemDetails` |
+| GET | `/api/items/location` | `hubId`, `itemId` | `GetItemLocation` |
+| GET | `/api/items/uses` | `modelId`, *or* `hubId` + `drawingItemId` | `GetOccurrences` / `GetDrawingSource` |
+| GET | `/api/items/where-used` | `hubId`, `itemId` | `GetWhereUsed` |
+| GET | `/api/items/drawings` | `hubId`, `designItemId` | `GetDrawingsForDesign` |
+| GET | `/api/items/classify` | `hubId`, `containerId`, `isProject`, optional `limit`, `cursor` | `ClassifyContents`, returns `{rows, next}` |
+| GET | `/api/items/thumbnail` | `modelId` | `GetThumbnail`, returns `{status, signedUrl}` |
+| GET | `/api/items/thumbnail/image` | `modelId` | the thumbnail image; 404 when there is none |
+| GET | `/api/items/properties` | `modelId` | `GetPhysicalProperties` |
+| POST | `/api/settings/port` | body `{"port": n}` | saves the port and rebinds |
+| GET / POST / DELETE | `/api/pins` | `hubId` (+ body / `id`) | list / add / remove pins |
+| POST | `/api/fusion/open`, `/api/step/download` | — | 501, not implemented |
+
+JSON fields are camelCase (`server/dto.go`). Pins keep the snake_case of the pin files. `web/src/api/types.ts` mirrors the DTOs and must be kept in step with them.
+
+The server-only `api` functions are `GetThumbnail(modelID)` and `GetPhysicalProperties(modelID)` (`api/thumbnail.go`, `api/properties.go`). Both query `model(modelId:)`, and both report an absent or empty result as `FAILED`, so the browser stops polling.
+
+---
+
+## Building
+
+The web UI is built into the binary:
+
+| Command | Result |
+|---|---|
+| `make build` | Builds the UI (`npm install && npm run build` in `web/`), then `go build -tags embed_ui`. Needs Node/npm. |
+| `make build-linux-arm64` | The same, cross-compiled as a static Linux aarch64 binary (`fusiondatacli-linux-arm64`). |
+| `make run` | `make build`, then `./fusiondatacli -server $(ARGS)`. |
+| `make web` | Only the UI, into `server/webdist/`. |
+| `make dev` / `go build .` | No embedded UI. `-server` then serves a "not built yet" page (`server/static_stub.go`). |
+
+`server/webdist/` is build output and is git-ignored. Release builds run `make web` as a goreleaser before-hook and pass `-tags embed_ui`.
+
+## Developing the UI
+
+The UI source is in `web/` (Vite, React, TypeScript, MUI, TanStack Query). For hot reload, run the Vite dev server and the Go server side by side:
+
+```sh
+cd web && npm run dev           # Vite on :5173
+./fusiondatacli -server -dev    # Go on :8080, proxies the UI to Vite
+```
+
+Open `http://localhost:8080`. In `-dev` mode the Go server reverse-proxies every non-`/api` request to `VITE_DEV_SERVER` (default `http://localhost:5173`) and answers cross-origin requests (`Access-Control-Allow-Origin: *`). The port is fixed to `-addr` in this mode, because the Vite proxy expects `:8080`.
+
+Alternatively, open Vite directly on `:5173`; it proxies `/api` to `:8080`.
+
+Type-check and build with `npm run build` in `web/`.
+
+---
+
+## Code layout
+
+```
+server/
+├── server.go        Run(): auth bootstrap, bind/rebind loop, browser opening, LAN URLs, network warning
+├── token.go         TokenManager: one shared APS token, serialised refresh, background refresher
+├── routes.go        /api routes + SPA fallback, middleware chain
+├── middleware.go    panic recovery, request logging, dev CORS
+├── handlers*.go     one file per area: nav, refs (uses/where-used/drawings/classify/thumbnails),
+│                    props, pins, settings, stubs
+├── dto.go           camelCase JSON shapes and mappers from api types
+├── thumbcache.go    bounded thumbnail status/URL/bytes cache
+├── settings.go      server.json (port)
+├── static*.go       embedded SPA (embed_ui tag), the stub, and the -dev proxy
+└── webdist/         built UI (git-ignored)
+
+web/src/
+├── api/             fetch client, TanStack Query hooks, DTO types
+├── components/      layout, columns, item rows, details panel, dialogs
+└── state/           navigation, pins, colour mode
+```

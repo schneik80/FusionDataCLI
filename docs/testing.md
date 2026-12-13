@@ -63,6 +63,7 @@ graph TD
 | `pins` | 70% | ~85% |
 | `audit` | — | ~87% |
 | `ui` | 30% | ~40% |
+| `server` | — | ~20% |
 
 `audit` (the `-mfgdm-report` crawler) is tested against an in-memory fake hub (`audit/fake_test.go`) that answers the crawler's aliased queries, enforces the API's 1000-points-per-query limit and a points-per-minute quota, and injects 429s, 5xx, failing lists, null rows and forbidden folders. It runs on a fake clock, so pacing and backoff tests take no real time. The key test, `TestCrawl_ThrottlingLosesNothing`, crawls the same hub with and without throttling and requires identical findings.
 
@@ -126,6 +127,7 @@ Several production endpoints and clock dependencies are declared as package-leve
 | `authEndpoint`, `tokenEndpoint`, `authScope` | `auth/oauth.go` | Point at fake auth server |
 | `callbackPort`, `CallbackURL` | `auth/callback.go` | Set to `0` so the kernel assigns an ephemeral port; rewrite `CallbackURL` to the resolved address |
 | `userHomeDir`, `nowFunc` | `api/download.go` | Stub home dir to `t.TempDir()`; freeze the clock for deterministic STEP-path output |
+| `browserCommand` | `server/server.go` | Replace the browser opener with `true` / `false` to test the success and failure logging without opening a browser |
 
 This is the convention to follow when adding a new external dependency or non-deterministic input that needs to be mockable.
 

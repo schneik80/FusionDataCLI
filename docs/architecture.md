@@ -42,6 +42,7 @@ C4Container
     title FusionDataCLI — Containers
 
     Person(user, "User")
+    Person(webuser, "Web UI user", "Any browser on the LAN")
 
     Container_Boundary(app, "FusionDataCLI (single binary)") {
         Component(main, "main", "Go — main.go", "CLI entry point. Loads config, wires packages, starts BubbleTea event loop with alternate-screen mode.")
@@ -51,6 +52,7 @@ C4Container
         Component(pins, "pins", "Go package", "Per-hub bookmark storage. Load/Save scoped by sanitized hub ID; MigrateLegacy promotes the pre-hub-scoping single-file pins.json on first run.")
         Component(fusion, "fusion", "Go package", "JSON-RPC client for the running Fusion desktop's local MCP server (open and insert document tools).")
         Component(ui, "ui", "Go package", "BubbleTea Model/Update/View. Three-column ranger-style browser with optional fourth details column. Pins overlay. Three color themes. About and debug overlays.")
+        Component(server, "server", "Go package", "-server mode. JSON REST API over api/pins with one shared APS token, plus the embedded React/MUI web UI. Opens the default browser on start.")
     }
 
     System_Ext(aps_auth, "APS Auth v2", "https://developer.api.autodesk.com/authentication/v2")
@@ -60,6 +62,11 @@ C4Container
 
     Rel(main, config, "Loads config")
     Rel(main, ui, "Creates Model, runs program")
+    Rel(main, server, "-server: server.Run")
+    Rel(webuser, server, "Web UI + /api", "HTTP :8080")
+    Rel(server, auth, "Bootstrap login, token refresh")
+    Rel(server, api, "Issues data queries")
+    Rel(server, pins, "Load / Save pins")
     Rel(ui, auth, "Triggers login / token check")
     Rel(ui, api, "Issues data queries")
     Rel(ui, pins, "Load(hubID) / Save(hubID, pins)")
@@ -271,9 +278,8 @@ FusionDataCLI/
 ├── api/
 │   ├── client.go            gqlQuery() retry loop + gqlQueryOnce(), NavItem (incl. RootModelID
 │   │                        + Subtype), SetRegion(), SetGraphqlEndpointForTesting()
-│   ├── queries.go           Hierarchy queries — GetHubs/Projects/Folders/Items; allPages() pagination;
-│   │                        items queries pull tipRootModel.id inline for designs so the
-│   │                        async classifier can probe relations without a second round-trip
+│   ├── queries.go           Hierarchy queries — GetHubs/Projects/Folders/SubFolders/Items; allPages()
+│   │                        pagination; item lists carry no model id (ClassifyContents adds it)
 │   ├── classify.go          ClassifyContents: assembly/part tags and model ids, one page per request
 │   ├── throttle.go          per-minute quota: shared 429 pause, point meter, background budget
 │   ├── details.go           GetItemDetails(), ItemDetails, VersionSummary, parseTime()
@@ -281,6 +287,8 @@ FusionDataCLI/
 │   │                        GetDrawingsForDesign, GetDrawingSource (Uses/WhereUsed/Drawings tabs)
 │   ├── locate.go            GetItemLocation — project + folder ancestry walk for Show in Location
 │   ├── download.go          RequestSTEPDerivative(), DownloadFile(), StepDownloadPath()
+│   ├── thumbnail.go         GetThumbnail(modelID), FetchThumbnailImage() — web UI only
+│   ├── properties.go        GetPhysicalProperties(modelID) — web UI Properties tab
 │   ├── raw.go               QueryRaw() — one round-trip returning status, Retry-After, data and
 │                            every error; the audit's API call (no retry, nothing dropped)
 │   └── debug.go             dbgLog (in-memory ring + debug.log file + stderr if redirected),
@@ -298,6 +306,18 @@ FusionDataCLI/
 │
 ├── fusion/
 │   └── mcp.go               Fusion desktop MCP client (open / insert document)
+│
+├── server/                  -server: JSON API + embedded web UI (see docs/web-server.md)
+│   ├── server.go            Run(): auth bootstrap, bind/rebind loop, opens the default browser
+│   ├── token.go             TokenManager — one shared APS token, serialised refresh
+│   ├── routes.go            /api routes, SPA fallback, middleware chain
+│   ├── handlers*.go         nav, refs/classify/thumbnails, properties, pins, settings, stubs
+│   ├── dto.go               camelCase JSON shapes + mappers
+│   ├── thumbcache.go        bounded thumbnail cache shared by every browser
+│   ├── static*.go           embedded SPA (-tags embed_ui), stub page, -dev Vite proxy
+│   └── webdist/             built web UI (git-ignored)
+│
+├── web/                     React + MUI + TypeScript source of the web UI (Vite)
 │
 ├── ui/
 │   ├── app.go               Model, Init, Update, View; nav + tab + Show-in-Location orchestration;
@@ -323,6 +343,7 @@ FusionDataCLI/
 │   ├── debugging.md         End-user defect-submission guide
 │   ├── development.md       Build, release, dependencies
 │   ├── navigation.md        Browser, tabs, Show-in-Location, pins, mouse, themes
+│   ├── web-server.md        -server web UI: flags, browser opening, JSON API, building
 │   └── testing.md           Three-layer test strategy + how to extend
 │
 ├── SECURITY-TODO.md         Pending security follow-ups (M1, M3, L1–L5)

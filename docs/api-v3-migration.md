@@ -40,8 +40,13 @@ v3 removes `ComponentVersion`, `DrawingVersion`, and the item-version objects. A
 | `GetDrawingSource` | `tipDrawingVersion.componentVersion` | `tipDrawing.model` |
 | `GetItemDetails` | `tipVersion`, `tipRootComponentVersion`, `itemVersions` | `tipRootModel` + `component`, per-type `history` |
 | `RequestSTEPDerivative` | `componentVersion.derivatives(outputFormat: STEP)` | `model.derivatives(targetFormat: [STEP])` |
+| `GetThumbnail` (web UI) | `componentVersion.thumbnail` | `model.thumbnail` (type unchanged) |
+| `GetPhysicalProperties` (web UI) | `componentVersion.physicalProperties` | `model.physicalProperties` (type unchanged) |
+| `ClassifyAndThumbnail` (web UI) | one `componentVersion` query per row: `occurrences(limit: 1)` + `thumbnail` | removed; the web UI uses `ClassifyContents` pages, and thumbnails are fetched when a design is opened |
 
-Renames that follow from this: `NavItem.ComponentVersionID` and `ItemDetails.RootComponentVersionID` are both now `RootModelID`. `ComponentRef` gained a `Kind` field.
+Renames that follow from this: `NavItem.ComponentVersionID` and `ItemDetails.RootComponentVersionID` are both now `RootModelID`. `ComponentRef` gained a `Kind` field. The web server's JSON API follows: `cvId` / `componentVersionId` / `rootComponentVersionId` are now `modelId` / `rootModelId`, and Where Used takes `hubId` + `itemId`.
+
+The web UI was ported after the rest, on 2026-12-12. The v3 migration guide lists `Model.thumbnail` and `Model.physicalProperties` with types unchanged from v2, so the sub-field selections were kept as they were. The web UI was then run against a live hub.
 
 `cmd/probe-assembly` (a v2-only diagnostic whose header said to delete it once the schema decision landed) is replaced by `cmd/probe-gql`, which sends any query or introspection to either endpoint.
 

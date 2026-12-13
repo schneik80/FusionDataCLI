@@ -9,6 +9,7 @@ Everything needed to build, run, test, and release FusionDataCLI from source.
 | Tool | Version | Purpose |
 |------|---------|---------|
 | Go | 1.22+ | Build and run |
+| Node.js + npm | current LTS | Build the web UI that `make build` embeds (`web/`) |
 | goreleaser | v2 | Cross-platform release builds |
 | git | any | Version tags trigger releases |
 | An APS app registration | — | Client ID for OAuth |
@@ -89,9 +90,14 @@ go build -ldflags \
   -o fusiondatacli .
 
 # Or use the Makefile
-make build CLIENT_ID=your-id
-make dev                          # go run . without embedded ID
+make build CLIENT_ID=your-id      # builds the web UI, then go build -tags embed_ui
+make build-linux-arm64            # the same, static Linux aarch64 (fusiondatacli-linux-arm64)
+make run                          # make build, then ./fusiondatacli -server
+make web                          # only the web UI, into server/webdist/
+make dev                          # Go only: no embedded client ID, no embedded web UI
 ```
+
+A binary built without `-tags embed_ui` runs `-server` with a "not built yet" page in place of the UI. Developing the web UI with hot reload is covered in [`docs/web-server.md`](web-server.md#developing-the-ui).
 
 ---
 
@@ -101,6 +107,11 @@ make dev                          # go run . without embedded ID
 graph TD
     main["main.go\nentry point + panic recovery"] --> config["config/\nClient ID, region, paths"]
     main --> ui["ui/\nBubbleTea TUI"]
+    main --> server["server/\n-server HTTP API +\nembedded web UI"]
+    server --> auth
+    server --> api_pkg
+    server --> pins["pins/\nhub-scoped pins"]
+    web["web/\nReact + MUI source"] -. "vite build →\nserver/webdist" .-> server
     ui --> auth["auth/\nOAuth PKCE"]
     ui --> api_pkg["api/\nGraphQL client"]
     ui --> fusion_pkg["fusion/\nFusion desktop MCP"]
@@ -177,6 +188,8 @@ All external dependencies are from the [Charm.sh](https://charm.sh) ecosystem. N
 go mod tidy     # sync go.mod + go.sum
 go mod download # pre-fetch dependencies
 ```
+
+The web UI (`web/`, see [`web-server.md`](web-server.md)) has its own npm dependencies, pinned in `web/package-lock.json`: React, MUI, TanStack Query, Font Awesome and Fontsource fonts, built with Vite and TypeScript. They end up only in the embedded bundle; the Go binary has no runtime dependency on Node.
 
 ---
 
