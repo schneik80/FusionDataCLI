@@ -12,14 +12,16 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/schneik80/FusionDataCLI/api"
-	"github.com/schneik80/FusionDataCLI/auth"
 	"github.com/schneik80/FusionDataCLI/config"
 	"github.com/schneik80/FusionDataCLI/pins"
 )
@@ -356,16 +358,35 @@ func browserURL(addr string) string {
 	return "http://" + net.JoinHostPort(host, port) + "/"
 }
 
-// openBrowser opens the web UI in the default system browser. Failure (no
-// desktop session, no opener installed) is logged, not fatal: the startup log
-// already lists the URLs to open by hand.
+// browserCommand returns the command that opens url in the default system
+// browser. A var so tests can substitute it.
+var browserCommand = func(url string) *exec.Cmd {
+	switch runtime.GOOS {
+	case "darwin":
+		return exec.Command("open", url)
+	case "windows":
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	default:
+		return exec.Command("xdg-open", url)
+	}
+}
+
+// openBrowser opens the web UI in the default system browser, in the
+// background so serving is not held up. Unlike auth.OpenBrowser it waits for
+// the opener's exit status: xdg-open starts fine but exits non-zero when it
+// finds no browser (no desktop session, e.g. over SSH), and that failure is
+// logged with the URL to open by hand rather than reported as success.
 func (s *Server) openBrowser(addr string) {
 	u := browserURL(addr)
-	if err := auth.OpenBrowser(u); err != nil {
-		s.logger.Warn("could not open the browser; open the URL by hand", "url", u, "err", err)
-		return
-	}
-	s.logger.Info("opened the web UI in the default browser", "url", u)
+	go func() {
+		out, err := browserCommand(u).CombinedOutput()
+		if err != nil {
+			s.logger.Warn("could not open the browser; open the URL by hand",
+				"url", u, "err", err, "output", strings.TrimSpace(string(out)))
+			return
+		}
+		s.logger.Info("opened the web UI in the default browser", "url", u)
+	}()
 }
 
 // warnOpenNetwork emits a visible warning when the server is bound to a
