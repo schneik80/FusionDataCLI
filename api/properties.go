@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Physical-property generation status values (Manufacturing Data Model v2).
+// Physical-property generation status values.
 // Generation is asynchronous, like thumbnails: a freshly-saved version may
 // report a non-COMPLETED status with empty measures.
 const (
@@ -21,8 +21,7 @@ type Measure struct {
 	Units   string
 }
 
-// PhysicalProperties holds a component version's mass/geometry properties from
-// the v2 Manufacturing Data Model API.
+// PhysicalProperties holds a design model's mass/geometry properties.
 type PhysicalProperties struct {
 	Status     string
 	Area       Measure
@@ -34,16 +33,16 @@ type PhysicalProperties struct {
 	BBoxHeight Measure
 }
 
-// GetPhysicalProperties fetches a component version's physical (mass) properties.
+// GetPhysicalProperties fetches a design model's physical (mass) properties.
 // Callers should treat a non-COMPLETED status as "still computing" and may poll.
-func GetPhysicalProperties(ctx context.Context, token, componentVersionID string) (*PhysicalProperties, error) {
-	if componentVersionID == "" {
-		return nil, fmt.Errorf("physical properties: empty componentVersionID")
+func GetPhysicalProperties(ctx context.Context, token, modelID string) (*PhysicalProperties, error) {
+	if modelID == "" {
+		return nil, fmt.Errorf("physical properties: empty modelID")
 	}
 
 	const q = `
-		query GetPhysicalProperties($cv: ID!) {
-			componentVersion(componentVersionId: $cv) {
+		query GetPhysicalProperties($modelId: ID!) {
+			model(modelId: $modelId) {
 				physicalProperties {
 					status
 					area    { displayValue definition { units { name } } }
@@ -59,7 +58,7 @@ func GetPhysicalProperties(ctx context.Context, token, componentVersionID string
 			}
 		}`
 
-	data, err := gqlQuery(ctx, token, q, map[string]any{"cv": componentVersionID})
+	data, err := gqlQuery(ctx, token, q, map[string]any{"modelId": modelID})
 	if err != nil {
 		return nil, fmt.Errorf("physical properties: %w", err)
 	}
@@ -73,7 +72,7 @@ func GetPhysicalProperties(ctx context.Context, token, componentVersionID string
 		} `json:"definition"`
 	}
 	var raw struct {
-		ComponentVersion struct {
+		Model struct {
 			PhysicalProperties *struct {
 				Status      string  `json:"status"`
 				Area        measure `json:"area"`
@@ -86,13 +85,13 @@ func GetPhysicalProperties(ctx context.Context, token, componentVersionID string
 					Height measure `json:"height"`
 				} `json:"boundingBox"`
 			} `json:"physicalProperties"`
-		} `json:"componentVersion"`
+		} `json:"model"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("physical properties decode: %w", err)
 	}
 
-	pp := raw.ComponentVersion.PhysicalProperties
+	pp := raw.Model.PhysicalProperties
 	if pp == nil {
 		// Null physicalProperties (e.g. no geometry) — report FAILED so the UI
 		// renders "unavailable" rather than spinning forever.

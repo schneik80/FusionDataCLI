@@ -9,32 +9,32 @@ func TestThumbCache_MetaAndImage(t *testing.T) {
 	c := newThumbCache(16, time.Minute)
 
 	// Absent.
-	if _, _, _, ok := c.meta("cv-1"); ok {
+	if _, _, _, ok := c.meta("model-1"); ok {
 		t.Fatal("meta ok=true for absent key")
 	}
-	if _, _, ok := c.image("cv-1"); ok {
+	if _, _, ok := c.image("model-1"); ok {
 		t.Fatal("image ok=true for absent key")
 	}
 
-	c.putMeta("cv-1", "SUCCESS", "https://signed.example/t.png")
-	status, url, fresh, ok := c.meta("cv-1")
+	c.putMeta("model-1", "SUCCESS", "https://signed.example/t.png")
+	status, url, fresh, ok := c.meta("model-1")
 	if !ok || status != "SUCCESS" || url == "" || !fresh {
 		t.Fatalf("meta = (%q,%q,fresh=%v,ok=%v), want SUCCESS/url/fresh/ok", status, url, fresh, ok)
 	}
 
 	// Image bytes absent until putImage.
-	if _, _, ok := c.image("cv-1"); ok {
+	if _, _, ok := c.image("model-1"); ok {
 		t.Fatal("image present before putImage")
 	}
-	c.putImage("cv-1", []byte("PNGDATA"), "image/png")
-	png, ctype, ok := c.image("cv-1")
+	c.putImage("model-1", []byte("PNGDATA"), "image/png")
+	png, ctype, ok := c.image("model-1")
 	if !ok || string(png) != "PNGDATA" || ctype != "image/png" {
 		t.Fatalf("image = (%q,%q,ok=%v)", png, ctype, ok)
 	}
 
 	// putMeta must preserve already-cached bytes.
-	c.putMeta("cv-1", "SUCCESS", "https://signed.example/t2.png")
-	if png, _, ok := c.image("cv-1"); !ok || string(png) != "PNGDATA" {
+	c.putMeta("model-1", "SUCCESS", "https://signed.example/t2.png")
+	if png, _, ok := c.image("model-1"); !ok || string(png) != "PNGDATA" {
 		t.Fatalf("bytes lost after putMeta: ok=%v png=%q", ok, png)
 	}
 }
@@ -63,9 +63,9 @@ func TestThumbCache_Eviction(t *testing.T) {
 
 func TestThumbCache_URLStaleness(t *testing.T) {
 	c := newThumbCache(16, time.Millisecond)
-	c.putMeta("cv-1", "SUCCESS", "https://signed.example/t.png")
+	c.putMeta("model-1", "SUCCESS", "https://signed.example/t.png")
 	time.Sleep(5 * time.Millisecond)
-	_, _, fresh, ok := c.meta("cv-1")
+	_, _, fresh, ok := c.meta("model-1")
 	if !ok {
 		t.Fatal("entry missing")
 	}

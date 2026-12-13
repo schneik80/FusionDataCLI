@@ -3,28 +3,49 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 )
 
-// ComponentRef describes a ComponentVersion shown in the Uses or
-// Where Used tab. For Uses (occurrences), this is a sub-component used
-// by the current design. For Where Used, this is a parent component
-// that consumes the current design.
+// ComponentRef describes one row of the Uses or Where Used tab.
+//
+//   - Uses on a design: a direct child Model of the design's root model.
+//   - Uses on a drawing: the Model the drawing documents.
+//   - Where Used: a design (or configured design) that holds the
+//     selected design at its own first level — a direct parent.
 type ComponentRef struct {
-	ID             string // ComponentVersion.id
+	ID             string // Model.id (Uses) or Item.id (Where Used)
 	Name           string
 	PartNumber     string
 	PartDesc       string
 	Material       string
-	DesignItemID   string // owning DesignItem.id, if exposed
-	DesignItemName string // owning DesignItem.name, if exposed
-	FusionWebURL   string // owning DesignItem.fusionWebUrl, if exposed
+	DesignItemID   string // owning Item.id — the Show-in-Location target
+	DesignItemName string // owning Item.name
+	FusionWebURL   string // owning Item.fusionWebUrl, if exposed
+	// Kind is set on Where Used rows: "design" | "configured" |
+	// "unknown". Empty on Uses rows.
+	Kind string
+	// Relation is set on Where Used rows: RelationDirect once the row is
+	// confirmed to hold the selected design at its first level. Empty
+	// when that could not be checked (see GetWhereUsed); such a row is
+	// listed anyway, so that a parent is never hidden by a failed check.
+	Relation string
 }
 
-// DrawingRef describes a DrawingVersion shown in the Drawings tab.
-// DrawingItemID is the parent DrawingItem.id — needed to drive
+// Where Used relation values. Only direct rows (and rows that could not
+// be checked) are returned; indirect is the internal verdict that drops
+// a row.
+const (
+	RelationDirect   = "direct"
+	relationIndirect = "indirect"
+)
+
+// DrawingRef describes a drawing shown in the Drawings tab.
+// DrawingItemID is the DrawingItem.id — needed to drive
 // Show-In-Location navigation from this row to the Contents column.
 type DrawingRef struct {
 	ID            string
@@ -35,113 +56,141 @@ type DrawingRef struct {
 	FusionWebURL  string
 }
 
-// GetOccurrences returns the immediate sub-component versions referenced
-// by the given component version (the "Uses" relationship).
-func GetOccurrences(ctx context.Context, token, componentVersionID string) ([]ComponentRef, error) {
-	const qFirst = `
-		query GetOccurrences($cvId: ID!) {
-			componentVersion(componentVersionId: $cvId) {
-				occurrences(pagination: { limit: 50 }) {
-					pagination { cursor }
-					results {
-						id
-						componentVersion {
-							id name partNumber partDescription materialName
-							designItemVersion { item { id name fusionWebUrl } }
-						}
-					}
-				}
-			}
-		}`
-	const qNext = `
-		query GetOccurrencesNext($cvId: ID!, $cursor: String!) {
-			componentVersion(componentVersionId: $cvId) {
-				occurrences(pagination: { cursor: $cursor, limit: 50 }) {
-					pagination { cursor }
-					results {
-						id
-						componentVersion {
-							id name partNumber partDescription materialName
-							designItemVersion { item { id name fusionWebUrl } }
-						}
-					}
-				}
-			}
-		}`
+// refsPageSize is the page-size hint for the Where Used query after its
+// first page. It matches relationBatchSize, so a page of rows is one
+// relation request.
+const refsPageSize = 25
 
-	type occResult struct {
-		ID               string `json:"id"`
-		ComponentVersion struct {
-			ID                string `json:"id"`
-			Name              string `json:"name"`
-			PartNumber        string `json:"partNumber"`
-			PartDesc          string `json:"partDescription"`
-			Material          string `json:"materialName"`
-			DesignItemVersion struct {
-				Item struct {
-					ID           string `json:"id"`
-					Name         string `json:"name"`
-					FusionWebURL string `json:"fusionWebUrl"`
-				} `json:"item"`
-			} `json:"designItemVersion"`
-		} `json:"componentVersion"`
+// propValue is the v3 Property wrapper around name / partNumber /
+// description / materialName. Only the display string is needed here.
+type propValue struct {
+	Value any `json:"value"`
+}
+
+// String flattens the PropertyValue scalar. It is a string for every
+// property this package reads, but the scalar is untyped in the schema,
+// so anything else is rendered rather than dropped.
+func (p *propValue) String() string {
+	if p == nil || p.Value == nil {
+		return ""
+	}
+	if s, ok := p.Value.(string); ok {
+		return s
+	}
+	return fmt.Sprint(p.Value)
+}
+
+// modelRef is the selection shared by every query that surfaces a Model
+// as a ComponentRef row. Every level is nullable in the schema.
+type modelRef struct {
+	ID        string     `json:"id"`
+	Name      *propValue `json:"name"`
+	Material  *propValue `json:"materialName"`
+	Component *struct {
+		PartNumber  *propValue `json:"partNumber"`
+		Description *propValue `json:"description"`
+	} `json:"component"`
+	DesignItem *struct {
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		FusionWebURL string `json:"fusionWebUrl"`
+	} `json:"designItem"`
+}
+
+const modelRefFields = `
+	id
+	name { value }
+	materialName { value }
+	component { partNumber { value } description { value } }
+	designItem { id name fusionWebUrl }`
+
+func (m *modelRef) toRef() ComponentRef {
+	r := ComponentRef{
+		ID:       m.ID,
+		Name:     m.Name.String(),
+		Material: m.Material.String(),
+	}
+	if m.Component != nil {
+		r.PartNumber = m.Component.PartNumber.String()
+		r.PartDesc = m.Component.Description.String()
+	}
+	if m.DesignItem != nil {
+		r.DesignItemID = m.DesignItem.ID
+		r.DesignItemName = m.DesignItem.Name
+		r.FusionWebURL = m.DesignItem.FusionWebURL
+	}
+	return r
+}
+
+// GetOccurrences returns the direct children of the given root model
+// (the "Uses" relationship), one row per instance.
+//
+// depth: 1 is load-bearing: assemblyRelations defaults to the whole
+// tree, which on a mid-sized assembly is hundreds of rows across every
+// sub-assembly instead of the immediate children the tab shows.
+func GetOccurrences(ctx context.Context, token, modelID string) ([]ComponentRef, error) {
+	const body = `{
+					pagination { cursor }
+					results { id toModel {` + modelRefFields + ` } }
+				}
+			}
+		}`
+	qFirst := fmt.Sprintf(`
+		query GetOccurrences($modelId: ID!) {
+			model(modelId: $modelId) {
+				assemblyRelations(depth: 1, pagination: { limit: %d }) `, pageSize) + body
+	qNext := fmt.Sprintf(`
+		query GetOccurrencesNext($modelId: ID!, $cursor: String!) {
+			model(modelId: $modelId) {
+				assemblyRelations(depth: 1, pagination: { cursor: $cursor, limit: %d }) `, pageSize) + body
+
+	type relResult struct {
+		ID      string    `json:"id"`
+		ToModel *modelRef `json:"toModel"`
 	}
 
-	all, err := allPages(ctx, token, qFirst, qNext, map[string]any{"cvId": componentVersionID}, func(data json.RawMessage) (string, []occResult, error) {
+	all, err := allPages(ctx, token, qFirst, qNext, map[string]any{"modelId": modelID}, func(data json.RawMessage) (string, []relResult, error) {
 		var r struct {
-			ComponentVersion struct {
-				Occurrences struct {
+			Model struct {
+				AssemblyRelations struct {
 					Pagination struct {
 						Cursor string `json:"cursor"`
 					} `json:"pagination"`
-					Results []occResult `json:"results"`
-				} `json:"occurrences"`
-			} `json:"componentVersion"`
+					Results []relResult `json:"results"`
+				} `json:"assemblyRelations"`
+			} `json:"model"`
 		}
 		if err := json.Unmarshal(data, &r); err != nil {
 			return "", nil, fmt.Errorf("occurrences: %w", err)
 		}
-		return r.ComponentVersion.Occurrences.Pagination.Cursor, r.ComponentVersion.Occurrences.Results, nil
+		return r.Model.AssemblyRelations.Pagination.Cursor, r.Model.AssemblyRelations.Results, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	refs := make([]ComponentRef, len(all))
-	for i, o := range all {
-		refs[i] = ComponentRef{
-			ID:             o.ComponentVersion.ID,
-			Name:           o.ComponentVersion.Name,
-			PartNumber:     o.ComponentVersion.PartNumber,
-			PartDesc:       o.ComponentVersion.PartDesc,
-			Material:       o.ComponentVersion.Material,
-			DesignItemID:   o.ComponentVersion.DesignItemVersion.Item.ID,
-			DesignItemName: o.ComponentVersion.DesignItemVersion.Item.Name,
-			FusionWebURL:   o.ComponentVersion.DesignItemVersion.Item.FusionWebURL,
+	refs := make([]ComponentRef, 0, len(all))
+	for _, rel := range all {
+		if rel.ToModel == nil {
+			continue
 		}
+		refs = append(refs, rel.ToModel.toRef())
 	}
 	return refs, nil
 }
 
-// GetDrawingSource returns the source design(s) referenced by the given
-// drawing item. For drawings, "Uses" means the design the drawing was
-// made from — the tip drawing version's componentVersion's owning
-// DesignItem. Most drawings reference exactly one design, so the
-// result list typically has a single entry; it is returned as a slice
-// so the Uses tab renderer can stay polymorphic across DesignItems
-// (occurrences) and DrawingItems (sources).
+// GetDrawingSource returns the model a drawing documents. For drawings,
+// "Uses" means the design the drawing was made from: the tip drawing's
+// model and its owning DesignItem. A drawing has one source, so the
+// result has at most one entry; it is a slice so the Uses tab renderer
+// stays polymorphic across designs (children) and drawings (source).
 func GetDrawingSource(ctx context.Context, token, hubID, drawingItemID string) ([]ComponentRef, error) {
 	const q = `
 		query GetDrawingSource($hubId: ID!, $itemId: ID!) {
 			item(hubId: $hubId, itemId: $itemId) {
 				... on DrawingItem {
-					tipDrawingVersion {
-						componentVersion {
-							id name partNumber partDescription materialName
-							designItemVersion {
-								item { id name fusionWebUrl }
-							}
-						}
+					tipDrawing {
+						model {` + modelRefFields + ` }
 					}
 				}
 			}
@@ -154,297 +203,448 @@ func GetDrawingSource(ctx context.Context, token, hubID, drawingItemID string) (
 
 	var raw struct {
 		Item struct {
-			TipDrawingVersion struct {
-				ComponentVersion struct {
-					ID                string `json:"id"`
-					Name              string `json:"name"`
-					PartNumber        string `json:"partNumber"`
-					PartDesc          string `json:"partDescription"`
-					Material          string `json:"materialName"`
-					DesignItemVersion struct {
-						Item struct {
-							ID           string `json:"id"`
-							Name         string `json:"name"`
-							FusionWebURL string `json:"fusionWebUrl"`
-						} `json:"item"`
-					} `json:"designItemVersion"`
-				} `json:"componentVersion"`
-			} `json:"tipDrawingVersion"`
+			TipDrawing *struct {
+				Model *modelRef `json:"model"`
+			} `json:"tipDrawing"`
 		} `json:"item"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("drawing source decode: %w", err)
 	}
 
-	cv := raw.Item.TipDrawingVersion.ComponentVersion
-	// If the drawing has no tipDrawingVersion (rare; uninitialized
-	// drawing), or the source DesignItem is missing, return an empty
-	// list so the UI shows the tab's empty state.
-	if cv.DesignItemVersion.Item.ID == "" && cv.ID == "" {
+	// No tip drawing, or a drawing whose source model is gone: return an
+	// empty list so the UI shows the tab's empty state.
+	if raw.Item.TipDrawing == nil || raw.Item.TipDrawing.Model == nil {
 		return nil, nil
 	}
-	return []ComponentRef{{
-		ID:             cv.ID,
-		Name:           cv.Name,
-		PartNumber:     cv.PartNumber,
-		PartDesc:       cv.PartDesc,
-		Material:       cv.Material,
-		DesignItemID:   cv.DesignItemVersion.Item.ID,
-		DesignItemName: cv.DesignItemVersion.Item.Name,
-		FusionWebURL:   cv.DesignItemVersion.Item.FusionWebURL,
-	}}, nil
+	ref := raw.Item.TipDrawing.Model.toRef()
+	if ref.ID == "" && ref.DesignItemID == "" {
+		return nil, nil
+	}
+	return []ComponentRef{ref}, nil
 }
 
-// GetWhereUsed returns the component versions that reference the given
-// component version (the reverse-lookup "Where Used" relationship).
-func GetWhereUsed(ctx context.Context, token, componentVersionID string) ([]ComponentRef, error) {
-	const qFirst = `
-		query GetWhereUsed($cvId: ID!) {
-			componentVersion(componentVersionId: $cvId) {
-				whereUsed(pagination: { limit: 50 }) {
+// GetWhereUsed returns the direct parents of the given design: the
+// designs that hold it at their own first level (the reverse-lookup
+// "Where Used" relationship).
+//
+// The API's Item.whereUsed lists far more than that. On live data it
+// returns every assembly above the design, however many levels up, the
+// drawings of the design and of those assemblies, and documents that
+// used the design in an older version. Nothing in the response says
+// which is which, so this runs in two steps:
+//
+//  1. The whereUsed list. Drawings are dropped here: the design's
+//     drawings have their own tab (GetDrawingsForDesign), and a drawing
+//     of an assembly further up is not a use of this design.
+//  2. One request reading each listed design's own first-level
+//     references (directRelations). A design is kept when the selected
+//     one is among them.
+//
+// What is returned besides confirmed parents (Relation RelationDirect):
+// a row that could not be checked keeps an empty Relation and is listed
+// too — a design whose references could not be read (damaged data, or
+// the relation request failed), and a configured design, which is not
+// asked. Hiding those could hide a real parent.
+//
+// What is dropped: indirect ancestors, and designs whose current
+// version references nothing at all (see relationNone).
+//
+// An error is returned only when the list itself could not be read.
+func GetWhereUsed(ctx context.Context, token, hubID, itemID string) ([]ComponentRef, error) {
+	const body = `{
 					pagination { cursor }
 					results {
-						id name partNumber partDescription materialName
-						designItemVersion { item { id name fusionWebUrl } }
+						__typename id name
+						... on DesignItem {
+							fusionWebUrl
+							tipRootModel {
+								id
+								materialName { value }
+								component { partNumber { value } description { value } }
+							}
+						}
+						... on ConfiguredDesignItem { fusionWebUrl }
 					}
 				}
 			}
 		}`
-	const qNext = `
-		query GetWhereUsedNext($cvId: ID!, $cursor: String!) {
-			componentVersion(componentVersionId: $cvId) {
-				whereUsed(pagination: { cursor: $cursor, limit: 50 }) {
-					pagination { cursor }
-					results {
-						id name partNumber partDescription materialName
-						designItemVersion { item { id name fusionWebUrl } }
-					}
-				}
-			}
-		}`
+	qFirst := fmt.Sprintf(`
+		query GetWhereUsed($hubId: ID!, $itemId: ID!) {
+			item(hubId: $hubId, itemId: $itemId) {
+				whereUsed(pagination: { limit: %d }) `, firstPageSize) + body
+	qNext := fmt.Sprintf(`
+		query GetWhereUsedNext($hubId: ID!, $itemId: ID!, $cursor: String!) {
+			item(hubId: $hubId, itemId: $itemId) {
+				whereUsed(pagination: { cursor: $cursor, limit: %d }) `, refsPageSize) + body
 
-	type cvResult struct {
-		ID                string `json:"id"`
-		Name              string `json:"name"`
-		PartNumber        string `json:"partNumber"`
-		PartDesc          string `json:"partDescription"`
-		Material          string `json:"materialName"`
-		DesignItemVersion struct {
-			Item struct {
-				ID           string `json:"id"`
-				Name         string `json:"name"`
-				FusionWebURL string `json:"fusionWebUrl"`
-			} `json:"item"`
-		} `json:"designItemVersion"`
+	type itemRef struct {
+		Typename     string `json:"__typename"`
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		FusionWebURL string `json:"fusionWebUrl"`
+		TipRootModel *struct {
+			ID        string     `json:"id"`
+			Material  *propValue `json:"materialName"`
+			Component *struct {
+				PartNumber  *propValue `json:"partNumber"`
+				Description *propValue `json:"description"`
+			} `json:"component"`
+		} `json:"tipRootModel"`
 	}
 
-	all, err := allPages(ctx, token, qFirst, qNext, map[string]any{"cvId": componentVersionID}, func(data json.RawMessage) (string, []cvResult, error) {
+	vars := map[string]any{"hubId": hubID, "itemId": itemID}
+	all, err := allPages(ctx, token, qFirst, qNext, vars, func(data json.RawMessage) (string, []itemRef, error) {
 		var r struct {
-			ComponentVersion struct {
+			Item struct {
 				WhereUsed struct {
 					Pagination struct {
 						Cursor string `json:"cursor"`
 					} `json:"pagination"`
-					Results []cvResult `json:"results"`
+					Results []itemRef `json:"results"`
 				} `json:"whereUsed"`
-			} `json:"componentVersion"`
+			} `json:"item"`
 		}
 		if err := json.Unmarshal(data, &r); err != nil {
 			return "", nil, fmt.Errorf("whereUsed: %w", err)
 		}
-		return r.ComponentVersion.WhereUsed.Pagination.Cursor, r.ComponentVersion.WhereUsed.Results, nil
+		return r.Item.WhereUsed.Pagination.Cursor, r.Item.WhereUsed.Results, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	// APS returns one ComponentVersion per *version* of each parent design
-	// that references this component, so a parent design with N saved
-	// versions shows up N times. The user just wants to know which
-	// designs reference theirs, not the per-version history — collapse
-	// to one entry per DesignItem, keeping the first seen. Refs with no
-	// DesignItemID (orphan component versions) are passed through so we
-	// don't accidentally collapse all of them into a single row.
+	// The API returns each item once, but a page boundary is not a
+	// uniqueness boundary — dedupe by id so a repeat can't double a row.
 	seen := make(map[string]bool, len(all))
 	refs := make([]ComponentRef, 0, len(all))
-	for _, c := range all {
-		diid := c.DesignItemVersion.Item.ID
-		if diid != "" {
-			if seen[diid] {
+	models := make(map[int]string) // row index → root model to check
+	for _, it := range all {
+		if it.Typename == "DrawingItem" {
+			continue
+		}
+		if it.ID != "" {
+			if seen[it.ID] {
 				continue
 			}
-			seen[diid] = true
+			seen[it.ID] = true
 		}
-		refs = append(refs, ComponentRef{
-			ID:             c.ID,
-			Name:           c.Name,
-			PartNumber:     c.PartNumber,
-			PartDesc:       c.PartDesc,
-			Material:       c.Material,
-			DesignItemID:   diid,
-			DesignItemName: c.DesignItemVersion.Item.Name,
-			FusionWebURL:   c.DesignItemVersion.Item.FusionWebURL,
-		})
+		ref := ComponentRef{
+			ID:             it.ID,
+			Name:           it.Name,
+			DesignItemID:   it.ID,
+			DesignItemName: it.Name,
+			FusionWebURL:   it.FusionWebURL,
+			Kind:           navItemFromTypename(it.ID, it.Name, it.Typename).Kind,
+		}
+		if m := it.TipRootModel; m != nil {
+			ref.Material = m.Material.String()
+			if m.Component != nil {
+				ref.PartNumber = m.Component.PartNumber.String()
+				ref.PartDesc = m.Component.Description.String()
+			}
+			if m.ID != "" {
+				models[len(refs)] = m.ID
+			}
+		}
+		refs = append(refs, ref)
 	}
-	return refs, nil
+
+	verdicts := directRelations(ctx, token, itemID, models)
+	var direct, unchecked []ComponentRef
+	for i, ref := range refs {
+		switch verdicts[i] {
+		case RelationDirect:
+			ref.Relation = RelationDirect
+			direct = append(direct, ref)
+		case relationIndirect, relationNone:
+			// An ancestor further up, or not a current user at all.
+		default:
+			unchecked = append(unchecked, ref)
+		}
+	}
+	return append(direct, unchecked...), nil
 }
 
-// GetDrawingsForDesign returns the unique drawing items that reference
-// any version of the given design item.
+// relationBatchSize is how many parents one direct/indirect request
+// covers. Each parent costs 12 query points, so 25 is 300 of the 1000
+// budget, and it matches the where-used page size.
+const relationBatchSize = 25
+
+// relationPageSize is the page size for a parent's first-level
+// references. 250 is the most the API accepts, costs the same points
+// and time as 50, and saves a second round for any parent with more
+// than 50 references.
+const relationPageSize = 250
+
+// relationCheckConcurrency caps the direct/indirect requests a single
+// Where Used load has in flight (only reached past 25 parents, or when
+// a refused batch is asked again one parent at a time).
+const relationCheckConcurrency = 4
+
+// maxRelationPages bounds the walk through one parent's references
+// (100 pages is 25000 first-level references) so a cursor that never
+// ends cannot hang a tab.
+const maxRelationPages = 100
+
+// relationCheck is one parent whose first-level references are being
+// searched for the selected item.
+type relationCheck struct {
+	key     int    // caller's row index
+	modelID string // parent's root model
+	cursor  string // next page of its relations; empty on the first
+	seen    int    // references read so far, across pages
+	rel     string // RelationDirect / relationIndirect / relationNone once decided
+	failed  bool   // its references could not be read
+}
+
+// relationNone is the internal verdict for a parent whose current
+// version has no references at all. whereUsed lists such items (on live
+// data: documents that used the design in an older version, and hidden
+// wrapper documents). A design that references nothing does not hold
+// this one, so its row is dropped.
+const relationNone = "none"
+
+// directRelations decides, for each parent root model, whether that
+// design references itemID at its own first level. The result maps the
+// caller's key to RelationDirect or relationIndirect; a parent whose
+// check failed is absent, and one whose current version references
+// nothing at all maps to relationNone.
 //
-// Rationale: in Fusion, a drawing references a specific *version* of a
-// component. When the design is saved, the tip-root component version
-// changes but the drawing keeps pointing at the older one — so the
-// naive `componentVersion(tipRoot).drawingVersions` query returns
-// empty for designs that have been edited since their drawing was
-// created. The correct path is rooted at the DesignItem: walk every
-// design version, collect each version's drawingItemVersions, then
-// dedupe by the drawing's lineage URN so the user sees one row per
-// unique drawing rather than one row per drawing-version-per-design-
-// version.
+// Indirect therefore means: the API lists the design as a user of this
+// item, its current version has references, and this item is not at
+// their first level. The path through the sub-assembly is not walked.
 //
-// Pagination on versions is required because APS caps query
-// complexity at 1000 points; the original limit-50×limit-50 form
-// scored ~23000 and was rejected, and even 10×10 came in at 1026.
-// The current 10 × 5 layout (10 design versions per round trip, up
-// to 5 drawing-item-versions per design version) lands around 510
-// points, well under the cap. Five drawings per design version
-// covers the realistic case (most designs have 1–2 drawings); a
-// design with >5 distinct drawings on the *same* version would lose
-// the overflow on that version, but other versions of the design
-// will still surface the same drawings via dedup.
+// All parents go into one request, each under its own alias, because a
+// request costs over a second however little it asks: seven parents
+// take about as long batched as one does alone. Parents with more
+// first-level references than a page holds, and no match yet, go round
+// again with their cursors.
 //
-// hubID is required because the underlying `item` query takes a hubId
-// argument. Returns drawings sorted by latest modification timestamp
-// (most recent first).
+// The scope argument is what makes this "direct" in the Fusion sense:
+// it returns the design's internal components plus the external designs
+// inserted into them, and stops there instead of descending into those
+// designs' own children.
+func directRelations(ctx context.Context, token, itemID string, models map[int]string) map[int]string {
+	out := make(map[int]string, len(models))
+	pending := make([]*relationCheck, 0, len(models))
+	for key, modelID := range models {
+		pending = append(pending, &relationCheck{key: key, modelID: modelID})
+	}
+	// Map order is random; keep the batches reproducible.
+	sort.Slice(pending, func(i, j int) bool { return pending[i].key < pending[j].key })
+
+	for page := 0; len(pending) > 0 && page < maxRelationPages; page++ {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, relationCheckConcurrency)
+		run := func(batch []*relationCheck) error {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			return relationBatch(ctx, token, itemID, batch)
+		}
+		for start := 0; start < len(pending); start += relationBatchSize {
+			end := min(start+relationBatchSize, len(pending))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				batch := pending[start:end]
+				err := run(batch)
+				if err == nil {
+					return
+				}
+				// The request as a whole failed. Only a refusal is worth
+				// asking again parent by parent: it is an answer about
+				// one of them (a model that no longer resolves nulls its
+				// root field), and the others can still be read. A
+				// request that timed out, was throttled to the end or
+				// kept failing transiently would fail the same way 25
+				// more times.
+				if len(batch) == 1 || ctx.Err() != nil || errors.Is(err, ErrFlaky) || errors.Is(err, ErrThrottled) {
+					for _, c := range batch {
+						c.failed = true
+					}
+					return
+				}
+				var inner sync.WaitGroup
+				for _, c := range batch {
+					inner.Add(1)
+					go func() {
+						defer inner.Done()
+						if run([]*relationCheck{c}) != nil {
+							c.failed = true
+						}
+					}()
+				}
+				inner.Wait()
+			}()
+		}
+		wg.Wait()
+
+		var next []*relationCheck
+		for _, c := range pending {
+			switch {
+			case c.failed:
+			case c.rel != "":
+				out[c.key] = c.rel
+			default:
+				next = append(next, c) // has a cursor, no match yet
+			}
+		}
+		pending = next
+	}
+	return out
+}
+
+// relationBatch runs one request covering every check in batch and
+// advances each: rel is set once the item is found (direct) or the
+// parent's references run out (indirect); otherwise cursor moves on.
+// A parent the API returns no references for — a document with damaged
+// data answers DATA_HAS_ERROR there, beside the others' answers — is
+// marked failed, alone. On error no check is modified.
+func relationBatch(ctx context.Context, token, itemID string, batch []*relationCheck) error {
+	var decl, sel []string
+	vars := make(map[string]any, 2*len(batch))
+	for i, c := range batch {
+		decl = append(decl, fmt.Sprintf("$m%d: ID!", i))
+		vars[fmt.Sprintf("m%d", i)] = c.modelID
+		paging := fmt.Sprintf("limit: %d", relationPageSize)
+		if c.cursor != "" {
+			decl = append(decl, fmt.Sprintf("$c%d: String!", i))
+			vars[fmt.Sprintf("c%d", i)] = c.cursor
+			paging = fmt.Sprintf("cursor: $c%d, %s", i, paging)
+		}
+		sel = append(sel, fmt.Sprintf(`
+			p%d: model(modelId: $m%d) {
+				assemblyRelations(scope: INTERNAL_PLUS_DIRECT_EXTERNAL, pagination: { %s }) {
+					pagination { cursor }
+					results { toModel { designItem { id } } }
+				}
+			}`, i, i, paging))
+	}
+	q := fmt.Sprintf("\n\t\tquery WhereUsedIsDirect(%s) {%s\n\t\t}", strings.Join(decl, ", "), strings.Join(sel, ""))
+
+	data, err := gqlQuery(ctx, token, q, vars)
+	if err != nil {
+		return fmt.Errorf("where-used relation: %w", err)
+	}
+	var r map[string]*struct {
+		AssemblyRelations *struct {
+			Pagination struct {
+				Cursor string `json:"cursor"`
+			} `json:"pagination"`
+			Results []struct {
+				ToModel *struct {
+					DesignItem *struct {
+						ID string `json:"id"`
+					} `json:"designItem"`
+				} `json:"toModel"`
+			} `json:"results"`
+		} `json:"assemblyRelations"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return fmt.Errorf("where-used relation decode: %w", err)
+	}
+	for i, c := range batch {
+		m := r[fmt.Sprintf("p%d", i)]
+		if m == nil || m.AssemblyRelations == nil {
+			c.failed = true
+			continue
+		}
+		ar := m.AssemblyRelations
+		c.cursor = ar.Pagination.Cursor
+		c.seen += len(ar.Results)
+		if c.cursor == "" {
+			c.rel = relationIndirect
+			if c.seen == 0 {
+				c.rel = relationNone
+			}
+		}
+		for _, rel := range ar.Results {
+			if rel.ToModel != nil && rel.ToModel.DesignItem != nil && rel.ToModel.DesignItem.ID == itemID {
+				c.rel = RelationDirect
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// GetDrawingsForDesign returns the drawing items that reference the
+// given design item, most recently modified first.
+//
+// DesignItem.drawingItems answers this directly. The v2 implementation
+// had to walk every saved version of the design and collect each
+// version's drawings, because a v2 drawing pointed at one specific
+// component version and went missing from the tip as soon as the design
+// was saved again.
 func GetDrawingsForDesign(ctx context.Context, token, hubID, designItemID string) ([]DrawingRef, error) {
-	const qFirst = `
+	const body = `{
+						pagination { cursor }
+						results {
+							id name fusionWebUrl
+							lastModifiedOn
+							lastModifiedBy { firstName lastName }
+						}
+					}
+				}
+			}
+		}`
+	qFirst := fmt.Sprintf(`
 		query GetDrawingsForDesign($hubId: ID!, $itemId: ID!) {
 			item(hubId: $hubId, itemId: $itemId) {
 				... on DesignItem {
-					versions(pagination: { limit: 10 }) {
-						pagination { cursor }
-						results {
-							drawingItemVersions(pagination: { limit: 5 }) {
-								results {
-									lastModifiedOn
-									lastModifiedBy { firstName lastName }
-									item { id name fusionWebUrl }
-								}
-							}
-						}
-					}
-				}
-			}
-		}`
-	const qNext = `
+					drawingItems(pagination: { limit: %d }) `, firstPageSize) + body
+	qNext := fmt.Sprintf(`
 		query GetDrawingsForDesignNext($hubId: ID!, $itemId: ID!, $cursor: String!) {
 			item(hubId: $hubId, itemId: $itemId) {
 				... on DesignItem {
-					versions(pagination: { cursor: $cursor, limit: 10 }) {
-						pagination { cursor }
-						results {
-							drawingItemVersions(pagination: { limit: 5 }) {
-								results {
-									lastModifiedOn
-									lastModifiedBy { firstName lastName }
-									item { id name fusionWebUrl }
-								}
-							}
-						}
-					}
-				}
-			}
-		}`
+					drawingItems(pagination: { cursor: $cursor, limit: %d }) `, pageSize) + body
 
-	type divResult struct {
-		ModifiedOn string  `json:"lastModifiedOn"`
-		ModifiedBy apiUser `json:"lastModifiedBy"`
-		Item       struct {
-			ID           string `json:"id"`
-			Name         string `json:"name"`
-			FusionWebURL string `json:"fusionWebUrl"`
-		} `json:"item"`
+	type drawingResult struct {
+		ID           string  `json:"id"`
+		Name         string  `json:"name"`
+		FusionWebURL string  `json:"fusionWebUrl"`
+		ModifiedOn   string  `json:"lastModifiedOn"`
+		ModifiedBy   apiUser `json:"lastModifiedBy"`
 	}
 
-	type accum struct {
-		ref     DrawingRef
-		modTime time.Time
-	}
-	byLineage := make(map[string]*accum)
-
-	var cursor string
-	first := true
-	for {
-		vars := map[string]any{"hubId": hubID, "itemId": designItemID}
-		q := qFirst
-		if !first {
-			q = qNext
-			vars["cursor"] = cursor
-		}
-		first = false
-
-		data, err := gqlQuery(ctx, token, q, vars)
-		if err != nil {
-			return nil, fmt.Errorf("drawings for design: %w", err)
-		}
-
-		var raw struct {
+	vars := map[string]any{"hubId": hubID, "itemId": designItemID}
+	all, err := allPages(ctx, token, qFirst, qNext, vars, func(data json.RawMessage) (string, []drawingResult, error) {
+		var r struct {
 			Item struct {
-				Versions struct {
+				DrawingItems struct {
 					Pagination struct {
 						Cursor string `json:"cursor"`
 					} `json:"pagination"`
-					Results []struct {
-						DrawingItemVersions struct {
-							Results []divResult `json:"results"`
-						} `json:"drawingItemVersions"`
-					} `json:"results"`
-				} `json:"versions"`
+					Results []drawingResult `json:"results"`
+				} `json:"drawingItems"`
 			} `json:"item"`
 		}
-		if err := json.Unmarshal(data, &raw); err != nil {
-			return nil, fmt.Errorf("drawings for design decode: %w", err)
+		if err := json.Unmarshal(data, &r); err != nil {
+			return "", nil, fmt.Errorf("drawings for design decode: %w", err)
 		}
-
-		// Walk every design-version's drawing list on this page.
-		// Dedupe by drawing lineage URN, keeping the most-recently-
-		// modified version so the row's metadata reflects the latest
-		// activity on that drawing.
-		for _, v := range raw.Item.Versions.Results {
-			for _, d := range v.DrawingItemVersions.Results {
-				lineage := d.Item.ID
-				if lineage == "" {
-					continue
-				}
-				modTime := parseTime(d.ModifiedOn)
-				cur, exists := byLineage[lineage]
-				if !exists || modTime.After(cur.modTime) {
-					byLineage[lineage] = &accum{
-						modTime: modTime,
-						ref: DrawingRef{
-							Name:          d.Item.Name,
-							DrawingItemID: lineage,
-							ModifiedOn:    modTime,
-							ModifiedBy:    d.ModifiedBy.fullName(),
-							FusionWebURL:  d.Item.FusionWebURL,
-						},
-					}
-				}
-			}
-		}
-
-		cursor = raw.Item.Versions.Pagination.Cursor
-		if cursor == "" {
-			break
-		}
+		return r.Item.DrawingItems.Pagination.Cursor, r.Item.DrawingItems.Results, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("drawings for design: %w", err)
 	}
 
-	refs := make([]DrawingRef, 0, len(byLineage))
-	for _, a := range byLineage {
-		refs = append(refs, a.ref)
+	seen := make(map[string]bool, len(all))
+	refs := make([]DrawingRef, 0, len(all))
+	for _, d := range all {
+		if d.ID == "" || seen[d.ID] {
+			continue
+		}
+		seen[d.ID] = true
+		refs = append(refs, DrawingRef{
+			Name:          d.Name,
+			DrawingItemID: d.ID,
+			ModifiedOn:    parseTime(d.ModifiedOn),
+			ModifiedBy:    d.ModifiedBy.fullName(),
+			FusionWebURL:  d.FusionWebURL,
+		})
 	}
-	sort.Slice(refs, func(i, j int) bool {
+	sort.SliceStable(refs, func(i, j int) bool {
 		return refs[i].ModifiedOn.After(refs[j].ModifiedOn)
 	})
 	return refs, nil

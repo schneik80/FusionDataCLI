@@ -1,4 +1,6 @@
+import { useEffect, useMemo } from 'react'
 import {
+  useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
@@ -76,28 +78,52 @@ export const useItemDetails = (
     staleTime: STALE,
   })
 
-// useClassify drives the per-row async refinement: each design row issues one
-// query to upgrade its icon to assembly/part. Concurrency is bounded by the
-// browser's per-host connection cap and the server's classify semaphore.
-export const useClassify = (cvId: string | undefined): UseQueryResult<Classify> =>
-  useQuery({
-    queryKey: ['classify', cvId],
-    queryFn: () => api.classify(cvId!),
-    enabled: !!cvId,
+// useClassification tags a container's designs as assembly or part, a page of
+// up to 50 designs per request, and learns each design's root model id along
+// the way. Pages are fetched one after another until the container is done;
+// the server runs them as background work, so they yield to navigation when
+// the minute's APS query points run low. Returns a map keyed by item id.
+export const useClassification = (
+  hubId: string | null,
+  containerId: string | null,
+  isProject: boolean,
+): Map<string, Classify> => {
+  const q = useInfiniteQuery({
+    queryKey: ['classify', hubId, containerId, isProject],
+    queryFn: ({ pageParam }) =>
+      api.classify({ hubId: hubId!, containerId: containerId!, isProject, cursor: pageParam }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next || undefined,
+    enabled: !!hubId && !!containerId,
     staleTime: Infinity,
+    retry: 1,
   })
 
-// useThumbnail fetches a component version's thumbnail. APS generates it
+  const { hasNextPage, isFetchingNextPage, isError, fetchNextPage } = q
+  useEffect(() => {
+    if (hasNextPage && !isFetchingNextPage && !isError) void fetchNextPage()
+  }, [hasNextPage, isFetchingNextPage, isError, fetchNextPage])
+
+  return useMemo(() => {
+    const m = new Map<string, Classify>()
+    for (const page of q.data?.pages ?? []) {
+      for (const row of page.rows) m.set(row.itemId, row)
+    }
+    return m
+  }, [q.data])
+}
+
+// useThumbnail fetches a design model's thumbnail. APS generates it
 // asynchronously, so the first response may be PENDING with no URL; poll every
 // 2s until the status settles on SUCCESS or FAILED.
 export const useThumbnail = (
-  cvId: string | undefined,
+  modelId: string | undefined,
   enabled: boolean,
 ): UseQueryResult<Thumbnail> =>
   useQuery({
-    queryKey: ['thumbnail', cvId],
-    queryFn: () => api.thumbnail(cvId!),
-    enabled: enabled && !!cvId,
+    queryKey: ['thumbnail', modelId],
+    queryFn: () => api.thumbnail(modelId!),
+    enabled: enabled && !!modelId,
     staleTime: Infinity,
     refetchInterval: (q) => {
       const s = q.state.data?.status
@@ -105,18 +131,18 @@ export const useThumbnail = (
     },
   })
 
-// useProperties fetches a component version's physical (mass) properties.
+// useProperties fetches a design model's physical (mass) properties.
 // Like thumbnails, generation is async, so poll every 2s until the status is
 // COMPLETED/FAILED — capped at ~15 polls so a stuck computation doesn't poll
 // forever.
 export const useProperties = (
-  cvId: string | undefined,
+  modelId: string | undefined,
   enabled: boolean,
 ): UseQueryResult<PhysicalProperties> =>
   useQuery({
-    queryKey: ['properties', cvId],
-    queryFn: () => api.properties(cvId!),
-    enabled: enabled && !!cvId,
+    queryKey: ['properties', modelId],
+    queryFn: () => api.properties(modelId!),
+    enabled: enabled && !!modelId,
     staleTime: Infinity,
     refetchInterval: (q) => {
       const s = q.state.data?.status
@@ -127,27 +153,28 @@ export const useProperties = (
   })
 
 export const useUses = (args: {
-  cvId?: string
+  modelId?: string
   hubId?: string
   drawingItemId?: string
   enabled: boolean
 }): UseQueryResult<ComponentRef[]> =>
   useQuery({
-    queryKey: ['uses', args.cvId, args.hubId, args.drawingItemId],
+    queryKey: ['uses', args.modelId, args.hubId, args.drawingItemId],
     queryFn: () =>
-      api.uses({ cvId: args.cvId, hubId: args.hubId, drawingItemId: args.drawingItemId }),
+      api.uses({ modelId: args.modelId, hubId: args.hubId, drawingItemId: args.drawingItemId }),
     enabled: args.enabled,
     staleTime: STALE,
   })
 
 export const useWhereUsed = (
-  cvId: string | undefined,
+  hubId: string | null,
+  itemId: string | undefined,
   enabled: boolean,
 ): UseQueryResult<ComponentRef[]> =>
   useQuery({
-    queryKey: ['whereUsed', cvId],
-    queryFn: () => api.whereUsed(cvId!),
-    enabled: enabled && !!cvId,
+    queryKey: ['whereUsed', hubId, itemId],
+    queryFn: () => api.whereUsed(hubId!, itemId!),
+    enabled: enabled && !!hubId && !!itemId,
     staleTime: STALE,
   })
 

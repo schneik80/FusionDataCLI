@@ -4,7 +4,7 @@
 // always travel as query params, never path segments.
 
 import type {
-  Classify,
+  ClassifyPage,
   ComponentRef,
   Contents,
   Details,
@@ -81,23 +81,30 @@ export const api = {
   itemLocation: (hubId: string, itemId: string) =>
     request<Location>(`/api/items/location${qs({ hubId, itemId })}`),
 
-  uses: (args: { cvId?: string; hubId?: string; drawingItemId?: string }) =>
+  uses: (args: { modelId?: string; hubId?: string; drawingItemId?: string }) =>
     request<ComponentRef[]>(`/api/items/uses${qs(args)}`),
 
-  whereUsed: (cvId: string) =>
-    request<ComponentRef[]>(`/api/items/where-used${qs({ cvId })}`),
+  whereUsed: (hubId: string, itemId: string) =>
+    request<ComponentRef[]>(`/api/items/where-used${qs({ hubId, itemId })}`),
 
   drawings: (hubId: string, designItemId: string) =>
     request<DrawingRef[]>(`/api/items/drawings${qs({ hubId, designItemId })}`),
 
-  classify: (cvId: string) =>
-    request<Classify>(`/api/items/classify${qs({ cvId })}`),
+  classify: (args: { hubId: string; containerId: string; isProject: boolean; cursor?: string }) =>
+    request<ClassifyPage>(
+      `/api/items/classify${qs({
+        hubId: args.hubId,
+        containerId: args.containerId,
+        isProject: String(args.isProject),
+        cursor: args.cursor,
+      })}`,
+    ),
 
-  thumbnail: (cvId: string) =>
-    request<Thumbnail>(`/api/items/thumbnail${qs({ cvId })}`),
+  thumbnail: (modelId: string) =>
+    request<Thumbnail>(`/api/items/thumbnail${qs({ modelId })}`),
 
-  properties: (cvId: string) =>
-    request<PhysicalProperties>(`/api/items/properties${qs({ cvId })}`),
+  properties: (modelId: string) =>
+    request<PhysicalProperties>(`/api/items/properties${qs({ modelId })}`),
 
   pins: (hubId: string) => request<Pin[]>(`/api/pins${qs({ hubId })}`),
 

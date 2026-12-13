@@ -105,7 +105,7 @@ The full URL passed to the OS browser handler is shown in the status bar so it c
 
 ### STEP download
 
-Press `shift+d` on a selected design (after the details panel has finished loading) to export it to STEP. The CLI requests a STEP derivative from the APS Manufacturing Data Model (`componentVersion(...).derivatives(outputFormat: STEP, generate: true)`), polls every two seconds until status is `SUCCESS` or `FAILED`, and then streams the signed-URL response to:
+Press `shift+d` on a selected design (after the details panel has finished loading) to export it to STEP. The CLI requests a STEP derivative from the APS Manufacturing Data Model (`model(...).derivatives(derivativeInput: { targetFormat: [STEP], generate: true })`), polls every two seconds until status is `SUCCESS` or `FAILED`, and then streams the signed-URL response to:
 
 ```
 ~/Downloads/<design-name>-<YYYYMMDD-HHMMSS>.stp
@@ -113,7 +113,35 @@ Press `shift+d` on a selected design (after the details panel has finished loadi
 
 If the home directory cannot be determined the file is written to `os.TempDir()` instead. Filenames are sanitised to a safe whitelist (alphanumerics, dash, underscore, space, dot) so cross-platform paths always round-trip cleanly.
 
-`shift+d` is only valid on `DesignItem` rows that have a `tipRootComponentVersion` — drawings (`DrawingItem`), configured designs (`ConfiguredDesignItem`), folders, and projects are not supported by the derivatives endpoint. Pressing `shift+d` on those rows is a no-op with a status-bar hint. A second `shift+d` press while a download is already in flight is also rejected so polls don't pile up.
+`shift+d` is only valid on `DesignItem` rows that have a `tipRootModel` — drawings (`DrawingItem`), configured designs (`ConfiguredDesignItem`), folders, and projects are not supported by the derivatives endpoint. Pressing `shift+d` on those rows is a no-op with a status-bar hint. A second `shift+d` press while a download is already in flight is also rejected so polls don't pile up.
+
+### MFGDM data report
+
+To audit a whole hub for documents and folders that are missing Manufacturing Data Model data, run the report command instead of the browser:
+
+```sh
+fusiondatacli -mfgdm-report -hub "My Hub"
+```
+
+It walks every project, folder and document, and writes `mfgdm-report-<hub>-<timestamp>.md` with every affected document and folder, their ids, and summary statistics. It paces itself under the API's per-minute quota and retries anything throttled, so a slow run does not lose data. See [`docs/mfgdm-report.md`](docs/mfgdm-report.md).
+
+### Web UI
+
+To browse in a web browser instead of the terminal, run the server:
+
+```sh
+fusiondatacli -server
+```
+
+It signs in (reusing the terminal UI's cached login), serves the web UI and a JSON API on `0.0.0.0:8080`, and opens the UI in your default browser. The startup log lists the LAN URLs other machines can use. There is no access control: anyone who can reach the port browses as your Autodesk account.
+
+| Flag | Effect |
+|---|---|
+| `-addr host:port` | Bind address. Without it the port comes from the web UI's Settings dialog (default 8080). |
+| `-no-browser` | Do not open the browser; for headless hosts and services. |
+| `-dev` | Proxy the UI to the Vite dev server (`cd web && npm run dev`) for hot reload. |
+
+The UI is built into the binary by `make build`, which needs Node/npm. `make build-linux-arm64` cross-compiles the same for Linux aarch64.
 
 ### Non-US hubs
 
@@ -148,7 +176,7 @@ git clone https://github.com/schneik80/FusionDataCLI
 cd FusionDataCLI
 ```
 
-**With your own APS app** (register a public client at [aps.autodesk.com/myapps](https://aps.autodesk.com/myapps), redirect URI `http://localhost:7879/callback`, scope `data:read`):
+**With your own APS app** (register a public client at [aps.autodesk.com/myapps](https://aps.autodesk.com/myapps), redirect URI `http://localhost:7879/callback`, scopes `data:read data:write`):
 
 ```sh
 make build CLIENT_ID=your-client-id
@@ -174,6 +202,9 @@ APS_CLIENT_ID=your-client-id ./fusiondatacli
 |---|---|
 | [`docs/navigation.md`](docs/navigation.md) | Three-column browser, details-pane tabs, Show in Location, mouse, themes |
 | [`docs/api.md`](docs/api.md) | APS Manufacturing Data Model GraphQL queries, retry behaviour, debug logging |
+| [`docs/mfgdm-report.md`](docs/mfgdm-report.md) | The `-mfgdm-report` hub audit: flags, findings, accuracy and throttling |
+| [`docs/cost-watch.md`](docs/cost-watch.md) | The `-cost-watch` demo: watch a project and write an Estimated Cost to each saved design |
+| [`docs/throttling.md`](docs/throttling.md) | Query points, the per-minute quota, and how the browser stays under it |
 | [`docs/authentication.md`](docs/authentication.md) | OAuth PKCE flow, token storage, refresh |
 | [`docs/architecture.md`](docs/architecture.md) | C4 diagrams, package layout, data flow, performance, resilience |
 | [`docs/debugging.md`](docs/debugging.md) | **Reporting a bug** — what to capture and how to file it |

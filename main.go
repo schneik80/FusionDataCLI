@@ -22,7 +22,10 @@ func main() {
 		serverMode = flag.Bool("server", false, "run an HTTP server (web UI + JSON API) instead of the TUI")
 		addr       = flag.String("addr", "0.0.0.0:8080", "bind address (with -server); overrides the configurable port setting")
 		dev        = flag.Bool("dev", false, "dev mode: proxy the web UI to the Vite dev server for HMR (with -server)")
+		noBrowser  = flag.Bool("no-browser", false, "with -server: do not open the web UI in the default browser")
 	)
+	report := registerReportFlags(flag.CommandLine)
+	watch := registerCostWatchFlags(flag.CommandLine)
 	flag.Parse()
 
 	// Whether -addr was given explicitly. When it was, it is authoritative and
@@ -37,11 +40,24 @@ func main() {
 
 	cfg, cfgErr := config.Load()
 
+	// -mfgdm-report is a batch command: no TUI, progress on stderr, a
+	// Markdown file as the result.
+	if report.run {
+		os.Exit(runReport(report, cfg, cfgErr))
+	}
+
+	// -cost-watch is the other batch command: it watches one project
+	// and writes an Estimated Cost to each newly saved design.
+	if watch.run {
+		os.Exit(runCostWatch(watch, report, cfg, cfgErr))
+	}
+
 	if *serverMode {
 		if err := server.Run(server.Options{
 			Addr:         *addr,
 			AddrExplicit: addrExplicit,
 			Dev:          *dev,
+			NoBrowser:    *noBrowser,
 			Config:       cfg,
 			CfgErr:       cfgErr,
 			Version:      version,

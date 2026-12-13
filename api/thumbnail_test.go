@@ -25,15 +25,15 @@ func TestGetThumbnail_Statuses(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var sawCV bool
+			var sawModel bool
 			srv := testutil.GraphQLServer(t, func(req testutil.GraphQLRequest) testutil.GraphQLResponse {
-				if v, ok := req.Variables["componentVersionId"].(string); ok && v == "cv-1" {
-					sawCV = true
+				if v, ok := req.Variables["modelId"].(string); ok && v == "model-1" {
+					sawModel = true
 				} else {
-					t.Errorf("Variables[componentVersionId] = %v, want \"cv-1\"", req.Variables["componentVersionId"])
+					t.Errorf("Variables[modelId] = %v, want \"model-1\"", req.Variables["modelId"])
 				}
 				return testutil.GraphQLResponse{Data: map[string]any{
-					"componentVersion": map[string]any{
+					"model": map[string]any{
 						"thumbnail": map[string]any{
 							"status":    tc.status,
 							"signedUrl": "https://signed.example/thumb.png",
@@ -43,12 +43,12 @@ func TestGetThumbnail_Statuses(t *testing.T) {
 			})
 			swapEndpoint(t, srv.URL)
 
-			gotStatus, gotURL, err := GetThumbnail(context.Background(), "tok", "cv-1")
+			gotStatus, gotURL, err := GetThumbnail(context.Background(), "tok", "model-1")
 			if err != nil {
 				t.Fatalf("GetThumbnail: %v", err)
 			}
-			if !sawCV {
-				t.Errorf("handler did not see componentVersionId variable")
+			if !sawModel {
+				t.Errorf("handler did not see modelId variable")
 			}
 			if gotStatus != tc.want {
 				t.Errorf("status = %q, want %q", gotStatus, tc.want)
@@ -58,62 +58,6 @@ func TestGetThumbnail_Statuses(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestClassifyAndThumbnail(t *testing.T) {
-	t.Run("assembly with ready thumbnail", func(t *testing.T) {
-		srv := testutil.GraphQLServer(t, func(req testutil.GraphQLRequest) testutil.GraphQLResponse {
-			return testutil.GraphQLResponse{Data: map[string]any{
-				"componentVersion": map[string]any{
-					"occurrences": map[string]any{
-						"results": []any{map[string]any{"id": "occ-1"}},
-					},
-					"thumbnail": map[string]any{
-						"status":    "SUCCESS",
-						"signedUrl": "https://signed.example/t.png",
-					},
-				},
-			}}
-		})
-		swapEndpoint(t, srv.URL)
-
-		isAsm, status, url, err := ClassifyAndThumbnail(context.Background(), "tok", "cv-1")
-		if err != nil {
-			t.Fatalf("ClassifyAndThumbnail: %v", err)
-		}
-		if !isAsm {
-			t.Error("isAssembly = false, want true (one occurrence)")
-		}
-		if status != "SUCCESS" {
-			t.Errorf("status = %q, want SUCCESS", status)
-		}
-		if url != "https://signed.example/t.png" {
-			t.Errorf("url = %q", url)
-		}
-	})
-
-	t.Run("part with empty thumbnail maps to FAILED", func(t *testing.T) {
-		srv := testutil.GraphQLServer(t, func(req testutil.GraphQLRequest) testutil.GraphQLResponse {
-			return testutil.GraphQLResponse{Data: map[string]any{
-				"componentVersion": map[string]any{
-					"occurrences": map[string]any{"results": []any{}},
-					"thumbnail":   map[string]any{"status": "", "signedUrl": ""},
-				},
-			}}
-		})
-		swapEndpoint(t, srv.URL)
-
-		isAsm, status, _, err := ClassifyAndThumbnail(context.Background(), "tok", "cv-1")
-		if err != nil {
-			t.Fatalf("ClassifyAndThumbnail: %v", err)
-		}
-		if isAsm {
-			t.Error("isAssembly = true, want false (no occurrences)")
-		}
-		if status != "FAILED" {
-			t.Errorf("status = %q, want FAILED (empty normalised)", status)
-		}
-	})
 }
 
 func TestFetchThumbnailImage(t *testing.T) {
@@ -153,12 +97,12 @@ func TestFetchThumbnailImage_HTTPError(t *testing.T) {
 	}
 }
 
-func TestGetThumbnail_EmptyComponentVersionID(t *testing.T) {
+func TestGetThumbnail_EmptyModelID(t *testing.T) {
 	_, _, err := GetThumbnail(context.Background(), "tok", "")
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if !strings.Contains(err.Error(), "empty componentVersionID") {
-		t.Errorf("error = %q, want substring \"empty componentVersionID\"", err.Error())
+	if !strings.Contains(err.Error(), "empty modelID") {
+		t.Errorf("error = %q, want substring \"empty modelID\"", err.Error())
 	}
 }

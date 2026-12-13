@@ -1,4 +1,4 @@
-import { useFolderContents, useProjectContents } from '../api/queries'
+import { useClassification, useFolderContents, useProjectContents } from '../api/queries'
 import type { Item } from '../api/types'
 import { useNav } from '../state/nav'
 import { usePinToggle } from '../state/pins'
@@ -22,6 +22,19 @@ export function ContentsColumn() {
     ? [...(rootQ.data?.folders ?? []), ...(rootQ.data?.items ?? [])]
     : (folderQ.data ?? [])
 
+  // Assembly/part tags and model ids for the designs in view, fetched a page
+  // at a time once the list itself has loaded.
+  const containerId = atRoot ? (nav.project?.id ?? null) : nav.currentFolderId
+  const classes = useClassification(
+    nav.hubId,
+    activeQ.isSuccess ? containerId : null,
+    atRoot,
+  )
+  const withClass = (item: Item): Item => {
+    const c = item.kind === 'design' ? classes.get(item.id) : undefined
+    return c ? { ...item, subtype: item.subtype || c.subtype, modelId: item.modelId || c.modelId } : item
+  }
+
   const onRowClick = (item: Item) => {
     if (item.isContainer) nav.enterFolder(item)
     else nav.selectItem(item)
@@ -36,7 +49,7 @@ export function ContentsColumn() {
       empty={!activeQ.isLoading && list.length === 0}
       emptyText={nav.project ? 'Empty folder' : 'Select a project'}
     >
-      {list.map((item) => (
+      {list.map(withClass).map((item) => (
         <ItemRow
           key={item.id}
           item={item}
@@ -44,7 +57,6 @@ export function ContentsColumn() {
           onClick={() => onRowClick(item)}
           pinned={pinnedIds.has(item.id)}
           onTogglePin={toggle}
-          classifyEnabled
         />
       ))}
     </Column>

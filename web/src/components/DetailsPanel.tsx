@@ -97,7 +97,7 @@ function SelectedDetails({ hubId, item }: { hubId: string | null; item: Item }) 
   }, [available, tab])
 
   const detailsQ = useItemDetails(hubId, item.id)
-  const cvId = item.componentVersionId || detailsQ.data?.rootComponentVersionId
+  const modelId = item.modelId || detailsQ.data?.rootModelId
 
   return (
     <>
@@ -115,7 +115,7 @@ function SelectedDetails({ hubId, item }: { hubId: string | null; item: Item }) 
               error={detailsQ.error as Error | null}
             />
           </Box>
-          <Thumbnail cvId={cvId} name={item.name} />
+          <Thumbnail modelId={modelId} name={item.name} />
         </Box>
       </Box>
 
@@ -135,11 +135,11 @@ function SelectedDetails({ hubId, item }: { hubId: string | null; item: Item }) 
         {tab === 'history' && (
           <HistoryTab query={detailsQ.data} loading={detailsQ.isLoading} error={detailsQ.error as Error | null} />
         )}
-        {tab === 'properties' && <PropertiesTab cvId={cvId} active />}
+        {tab === 'properties' && <PropertiesTab modelId={modelId} active />}
         {tab === 'uses' && (
-          <UsesTab kind={item.kind} hubId={hubId} itemId={item.id} cvId={cvId} active />
+          <UsesTab kind={item.kind} hubId={hubId} itemId={item.id} modelId={modelId} active />
         )}
-        {tab === 'whereUsed' && <WhereUsedTab cvId={cvId} active />}
+        {tab === 'whereUsed' && <WhereUsedTab hubId={hubId} itemId={item.id} active />}
         {tab === 'drawings' && <DrawingsTab hubId={hubId} designItemId={item.id} active />}
       </Box>
     </>
@@ -154,23 +154,23 @@ const THUMBNAIL_POLL_TIMEOUT_MS = 30_000
 
 // Thumbnail renders the component's preview image, sitting to the right of the
 // details metadata. Only designs (and configured designs) carry a
-// componentVersionId, so for everything else cvId is undefined and nothing is
+// root model id, so for everything else modelId is undefined and nothing is
 // shown (the metadata then takes the full width). Capped at 200×200.
-function Thumbnail({ cvId, name }: { cvId?: string; name: string }) {
+function Thumbnail({ modelId, name }: { modelId?: string; name: string }) {
   // Give up on a perpetually-PENDING thumbnail after a window. Disabling the
   // query via `enabled` also stops its 2s polling.
   const [gaveUp, setGaveUp] = useState(false)
-  const q = useThumbnail(cvId, !!cvId && !gaveUp)
+  const q = useThumbnail(modelId, !!modelId && !gaveUp)
   const status = q.data?.status
 
   useEffect(() => {
     setGaveUp(false)
-    if (!cvId || status === 'SUCCESS' || status === 'FAILED') return
+    if (!modelId || status === 'SUCCESS' || status === 'FAILED') return
     const timer = window.setTimeout(() => setGaveUp(true), THUMBNAIL_POLL_TIMEOUT_MS)
     return () => window.clearTimeout(timer)
-  }, [cvId, status])
+  }, [modelId, status])
 
-  if (!cvId) return null
+  if (!modelId) return null
   // No image to show: a hard error, a failed/absent thumbnail, or we gave up
   // waiting for a still-generating one.
   if (q.isError || status === 'FAILED' || gaveUp) return null
@@ -198,7 +198,7 @@ function Thumbnail({ cvId, name }: { cvId?: string; name: string }) {
           // Same-origin proxy: the server caches the bytes (usually pre-warmed
           // by the classify probe) and streams them, avoiding a cross-origin
           // fetch to the APS CDN on every view.
-          src={`/api/items/thumbnail/image?cvId=${encodeURIComponent(cvId)}`}
+          src={`/api/items/thumbnail/image?modelId=${encodeURIComponent(modelId)}`}
           alt={`${name} thumbnail`}
           sx={{ width: '100%', height: '100%', objectFit: 'contain' }}
         />
@@ -275,8 +275,8 @@ function DetailsSummary({
 
 // PropertiesTab shows the component version's physical (mass) properties from
 // the v2 API. Generation is async, so it polls while computing.
-function PropertiesTab({ cvId, active }: { cvId?: string; active: boolean }) {
-  const q = useProperties(cvId, active)
+function PropertiesTab({ modelId, active }: { modelId?: string; active: boolean }) {
+  const q = useProperties(modelId, active)
   if (q.isLoading) return <TabSpinner />
   if (q.error) return <TabError error={q.error as Error} />
   const p = q.data
@@ -356,21 +356,21 @@ function UsesTab({
   kind,
   hubId,
   itemId,
-  cvId,
+  modelId,
   active,
 }: {
   kind: string
   hubId: string | null
   itemId: string
-  cvId?: string
+  modelId?: string
   active: boolean
 }) {
   const isDrawing = kind === 'drawing'
   const q = useUses({
-    cvId: isDrawing ? undefined : cvId,
+    modelId: isDrawing ? undefined : modelId,
     hubId: isDrawing ? hubId ?? undefined : undefined,
     drawingItemId: isDrawing ? itemId : undefined,
-    enabled: active && (isDrawing ? !!hubId : !!cvId),
+    enabled: active && (isDrawing ? !!hubId : !!modelId),
   })
   return (
     <RefList
@@ -382,8 +382,16 @@ function UsesTab({
   )
 }
 
-function WhereUsedTab({ cvId, active }: { cvId?: string; active: boolean }) {
-  const q = useWhereUsed(cvId, active)
+function WhereUsedTab({
+  hubId,
+  itemId,
+  active,
+}: {
+  hubId: string | null
+  itemId: string
+  active: boolean
+}) {
+  const q = useWhereUsed(hubId, itemId, active)
   return (
     <RefList
       loading={q.isLoading}
@@ -446,8 +454,14 @@ function RefList({
           itemId={r.designItemId}
           name={r.designItemName || r.name}
           kind="design"
-          componentVersionId={r.id}
-          secondary={[r.partNumber, r.material].filter(Boolean).join(' · ') || undefined}
+          // Uses rows are models (id = model id); Where Used rows are items
+          // (id = item id, kind set), whose model the details panel resolves.
+          modelId={r.kind ? undefined : r.id}
+          secondary={
+            [r.partNumber, r.material, r.kind && !r.relation ? 'unconfirmed' : '']
+              .filter(Boolean)
+              .join(' · ') || undefined
+          }
         />
       ))}
     </List>
@@ -462,13 +476,13 @@ function NavRow({
   itemId,
   name,
   kind,
-  componentVersionId,
+  modelId,
   secondary,
 }: {
   itemId?: string
   name: string
   kind: string
-  componentVersionId?: string
+  modelId?: string
   secondary?: string
 }) {
   const nav = useNav()
@@ -503,7 +517,7 @@ function NavRow({
         id: itemId!,
         name,
         kind,
-        componentVersionId,
+        modelId,
         isContainer: false,
       })
     } catch {

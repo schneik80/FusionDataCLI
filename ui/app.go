@@ -48,8 +48,8 @@ const (
 
 // Details-pane tabs. tabDetails is the existing metadata view; the other
 // three are component-level cross-references on the selected design's
-// tipRootComponentVersion. They are only meaningful for DesignItems with a
-// populated RootComponentVersionID — for other item kinds the tab strip
+// tipRootModel. They are only meaningful for DesignItems with a
+// populated RootModelID — for other item kinds the tab strip
 // is hidden and only the Details view renders.
 type detailsTab int
 
@@ -97,18 +97,24 @@ type (
 	tokenReadyMsg      struct{ token string }
 	hubsLoadedMsg      struct{ items []api.NavItem }
 	projectsLoadedMsg  struct{ items []api.NavItem }
-	contentsLoadedMsg  struct{ items []api.NavItem }
+	contentsLoadedMsg  struct {
+		items []api.NavItem
+		// The folder or project root the items belong to, for the
+		// follow-up classification of its designs.
+		containerID string
+		isProject   bool
+	}
 	detailsLoadedMsg   struct{ details *api.ItemDetails }
 	// usesLoadedMsg / whereUsedLoadedMsg / drawingsLoadedMsg deliver the
-	// async result of a per-tab fetch. cvid identifies which component
-	// version the data is for, so a stale response that arrives after the
+	// async result of a per-tab fetch. modelID identifies which root
+	// model the data is for, so a stale response that arrives after the
 	// user has navigated away can still be cached without overwriting
 	// state for the new selection.
-	usesLoadedMsg      struct{ cvid string; items []api.ComponentRef; err error }
-	whereUsedLoadedMsg struct{ cvid string; items []api.ComponentRef; err error }
+	usesLoadedMsg      struct{ modelID string; items []api.ComponentRef; err error }
+	whereUsedLoadedMsg struct{ modelID, itemID string; items []api.ComponentRef; err error }
 	// drawingsLoadedMsg key is the DesignItem.id (lineage URN), not a
-	// component-version id — drawings are aggregated across all versions
-	// of the design, so we cache by the stable item identity.
+	// root-model id — drawings hang off the design item itself,
+	// so we cache by the stable item identity.
 	drawingsLoadedMsg  struct{ itemID string; items []api.DrawingRef;   err error }
 	// itemLocationLoadedMsg is the result of GetItemLocation, used to
 	// orchestrate "Show in Location" navigation from the Uses /
@@ -139,10 +145,10 @@ type (
 		status    string
 		signedURL string
 		err       error
-		// cvid + name are echoed back so the Update handler can keep
+		// modelID + name are echoed back so the Update handler can keep
 		// polling / continue with the download without having to look
 		// the design back up in the model (which may have moved on).
-		cvid string
+		modelID string
 		name string
 	}
 	// stepDoneMsg fires after the STEP file has been written to disk
@@ -151,18 +157,24 @@ type (
 		path string
 		err  error
 	}
-	// itemClassifiedMsg refines a single Contents-column row's design
-	// subtype (assembly vs part) after the async ClassifyAssembly probe
-	// returns. gen carries the contentsGen value at dispatch time so
-	// late-arriving refinements that belong to a folder the user has
-	// already navigated away from are dropped on the floor instead of
-	// stamping stale state onto the new selection.
-	itemClassifiedMsg struct {
-		gen        int
-		itemID     string
-		isAssembly bool
-		err        error
+	// contentsClassifiedMsg carries one page of assembly/part tags for
+	// the Contents column (api.ClassifyContents). gen is the contentsGen
+	// value at dispatch time, so a page that belongs to a folder the
+	// user has already left is dropped instead of stamping stale state
+	// onto the new selection. asked is the page size requested, next
+	// the cursor for the page after it.
+	contentsClassifiedMsg struct {
+		gen   int
+		rows  []api.Classification
+		asked int
+		next  string
+		err   error
 	}
+	// detailsDueMsg fires a moment after the cursor lands on a
+	// document. The details are fetched only if the cursor is still
+	// there, so running the cursor down a list does not buy a details
+	// query (and whatever the active tab needs) for every row passed.
+	detailsDueMsg struct{ itemID string }
 )
 
 // ---------------------------------------------------------------------------
@@ -235,13 +247,13 @@ type Model struct {
 	// flow works without re-pressing the tab key per item.
 	detailsTab detailsTab
 	// Per-tab loading flags (true while a fetch is in flight for the
-	// currently-selected component version). Keyed by tab index.
+	// currently-selected root model). Keyed by tab index.
 	tabLoading [numDetailsTabs]bool
 	// Per-tab last error message. Cleared on successful fetch or on
 	// item change. Shown verbatim in the tab content area.
 	tabErr [numDetailsTabs]string
-	// Per-tab caches keyed by ComponentVersion.id. The cvid is whatever
-	// m.details.RootComponentVersionID was when the fetch started, so
+	// Per-tab caches keyed by the root Model.id. The modelID is whatever
+	// m.details.RootModelID was when the fetch started, so
 	// async responses arriving after a navigation are still stored under
 	// the right key and don't pollute the active item's view.
 	usesCache      map[string][]api.ComponentRef
@@ -286,6 +298,26 @@ type Model struct {
 	// already moved on can't stamp stale "assembly" / "part" onto
 	// the new selection.
 	contentsGen int
+
+	// classify tracks the assembly/part tagging of the Contents
+	// column, which is bought a page at a time as the cursor nears
+	// rows that are not tagged yet. covered counts the documents, in
+	// list order, that the pages fetched so far span.
+	classify struct {
+		containerID string
+		isProject   bool
+		cursor      string
+		covered     int
+		inFlight    bool
+		done        bool
+	}
+	// classCache remembers the tags by item id for the session, so
+	// coming back to a folder costs nothing.
+	classCache map[string]api.Classification
+
+	// listings serves a project list or a container's contents again
+	// for a short while without asking the API (see listings.go).
+	listings *listingCache
 
 	// For column 2: when drilling into a subfolder, track the stack so we can go back.
 	folderStack []breadcrumbEntry
@@ -412,6 +444,8 @@ func New(cfg *config.Config, cfgErr error, version string) Model {
 			mouseEnabled:   true,
 			pins:           loadedPins,
 			detailsCache:   make(map[string]*api.ItemDetails),
+			classCache:     make(map[string]api.Classification),
+			listings:       newListingCache(),
 			usesCache:      make(map[string][]api.ComponentRef),
 			whereUsedCache: make(map[string][]api.ComponentRef),
 			drawingsCache:  make(map[string][]api.DrawingRef),
@@ -428,6 +462,8 @@ func New(cfg *config.Config, cfgErr error, version string) Model {
 		mouseEnabled:   true,
 		pins:           loadedPins,
 		detailsCache:   make(map[string]*api.ItemDetails),
+		classCache:     make(map[string]api.Classification),
+		listings:       newListingCache(),
 		usesCache:      make(map[string][]api.ComponentRef),
 		whereUsedCache: make(map[string][]api.ComponentRef),
 		drawingsCache:  make(map[string][]api.DrawingRef),
@@ -501,14 +537,18 @@ func loadHubsCmd(token string) tea.Cmd {
 	}
 }
 
-func loadProjectsCmd(token, hubID string) tea.Cmd {
+func loadProjectsCmd(cache *listingCache, token, hubID string) tea.Cmd {
 	return func() tea.Msg {
+		if items, ok := cache.get("projects:" + hubID); ok {
+			return projectsLoadedMsg{items}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), navRequestTimeout)
 		defer cancel()
 		items, err := api.GetProjects(ctx, token, hubID)
 		if err != nil {
 			return errMsg{err}
 		}
+		cache.put("projects:"+hubID, items)
 		return projectsLoadedMsg{items}
 	}
 }
@@ -516,8 +556,11 @@ func loadProjectsCmd(token, hubID string) tea.Cmd {
 // loadProjectContentsCmd loads the root contents of a project.
 // It fetches both top-level folders (foldersByProject) and project-level items
 // (itemsByProject) concurrently and merges them — folders first, then items.
-func loadProjectContentsCmd(token, projectID string) tea.Cmd {
+func loadProjectContentsCmd(cache *listingCache, token, projectID string) tea.Cmd {
 	return func() tea.Msg {
+		if items, ok := cache.get("project:" + projectID); ok {
+			return contentsLoadedMsg{items: items, containerID: projectID, isProject: true}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), navRequestTimeout)
 		defer cancel()
 
@@ -543,55 +586,136 @@ func loadProjectContentsCmd(token, projectID string) tea.Cmd {
 			return errMsg{iErr}
 		}
 		combined := append(folders, items...)
-		return contentsLoadedMsg{combined}
+		cache.put("project:"+projectID, combined)
+		return contentsLoadedMsg{items: combined, containerID: projectID, isProject: true}
 	}
 }
 
-func loadItemsCmd(token, hubID, folderID string) tea.Cmd {
+func loadItemsCmd(cache *listingCache, token, hubID, folderID string) tea.Cmd {
 	return func() tea.Msg {
+		if items, ok := cache.get("folder:" + hubID + ":" + folderID); ok {
+			return contentsLoadedMsg{items: items, containerID: folderID}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), navRequestTimeout)
 		defer cancel()
-		items, err := api.GetItems(ctx, token, hubID, folderID)
-		if err != nil {
-			return errMsg{err}
+
+		// A folder's documents and its sub-folders come from two
+		// different queries; fetch both and list folders first, the
+		// way a project root does.
+		var (
+			folders, items []api.NavItem
+			fErr, iErr     error
+			wg             sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			folders, fErr = api.GetSubFolders(ctx, token, hubID, folderID)
+		}()
+		go func() {
+			defer wg.Done()
+			items, iErr = api.GetItems(ctx, token, hubID, folderID)
+		}()
+		wg.Wait()
+		if fErr != nil {
+			return errMsg{fErr}
 		}
-		return contentsLoadedMsg{items}
+		if iErr != nil {
+			return errMsg{iErr}
+		}
+		combined := append(folders, items...)
+		cache.put("folder:"+hubID+":"+folderID, combined)
+		return contentsLoadedMsg{items: combined, containerID: folderID}
 	}
 }
 
-// classifyDesignCmd runs api.ClassifyAssembly off the main goroutine and
-// posts an itemClassifiedMsg back to Update when it completes. The gen
-// argument is captured at dispatch time and echoed in the response so a
-// late refinement after the user has navigated away can be ignored — see
-// the itemClassifiedMsg handler in Update for the gen check. The API
-// call itself rate-limits via a package-level semaphore (8 concurrent),
-// so a fanout of 50 cmds here doesn't translate into 50 simultaneous
-// HTTPS connections against the gateway.
-func classifyDesignCmd(token, itemID, componentVersionID string, gen int) tea.Cmd {
+// classifyPageCmd fetches the assembly/part tags for one page of a
+// container's documents. The request is background work: api holds it
+// back while the minute's query points are mostly spent, so the tags
+// never crowd out what the user is waiting on.
+func classifyPageCmd(token, hubID, containerID string, isProject bool, limit int, cursor string, gen int) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), navRequestTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), classifyTimeout)
 		defer cancel()
-		isAsm, err := api.ClassifyAssembly(ctx, token, componentVersionID)
-		return itemClassifiedMsg{gen: gen, itemID: itemID, isAssembly: isAsm, err: err}
+		rows, next, err := api.ClassifyContents(ctx, token, hubID, containerID, isProject, limit, cursor)
+		return contentsClassifiedMsg{gen: gen, rows: rows, asked: limit, next: next, err: err}
 	}
 }
 
-// classifyContentsCmd fans out classifyDesignCmd over every DesignItem
-// in items that has a known componentVersionID. Returns nil when nothing
-// needs classifying so Update can return (m, nil) cleanly. The cmds run
-// concurrently under tea.Batch; the gateway-side concurrency cap lives
-// in api.ClassifyAssembly's semaphore.
-func classifyContentsCmd(token string, items []api.NavItem, gen int) tea.Cmd {
-	var cmds []tea.Cmd
-	for _, it := range items {
-		if it.Kind == "design" && it.ComponentVersionID != "" && it.Subtype == "" {
-			cmds = append(cmds, classifyDesignCmd(token, it.ID, it.ComponentVersionID, gen))
+// classifyTimeout is generous: a classification page may sit out a
+// throttle pause or wait for the background point budget.
+const classifyTimeout = 90 * time.Second
+
+// detailsDelay is how long the cursor has to rest on a document before
+// its details are fetched.
+const detailsDelay = 150 * time.Millisecond
+
+// applyClassification stamps one design row with its tag and model id.
+func applyClassification(it *api.NavItem, c api.Classification) {
+	it.RootModelID = c.RootModelID
+	if c.IsAssembly {
+		it.Subtype = "assembly"
+	} else {
+		it.Subtype = "part"
+	}
+}
+
+// startClassify resets the tagging state for freshly loaded contents,
+// applies whatever the session already knows, and asks for the first
+// page if the cursor's neighbourhood needs one.
+func (m *Model) startClassify(containerID string, isProject bool) tea.Cmd {
+	m.classify.containerID, m.classify.isProject = containerID, isProject
+	m.classify.cursor, m.classify.covered = "", 0
+	m.classify.inFlight, m.classify.done = false, containerID == ""
+	for i := range m.cols[colContents] {
+		it := &m.cols[colContents][i]
+		if c, ok := m.classCache[it.ID]; ok && it.Kind == "design" {
+			applyClassification(it, c)
 		}
 	}
-	if len(cmds) == 0 {
+	return m.classifyMore()
+}
+
+// classifyMore returns the command for the next page of tags when one
+// is wanted: nothing is in flight, the list is not exhausted, and the
+// cursor is within a page of documents the pages so far do not span.
+// Documents follow the folders in the column and classification pages
+// follow the document order, so the count of documents covered is
+// enough to tell.
+func (m *Model) classifyMore() tea.Cmd {
+	c := &m.classify
+	if c.done || c.inFlight || m.selectedHubID == "" {
 		return nil
 	}
-	return tea.Batch(cmds...)
+	items := m.cols[colContents]
+	folders := 0
+	for folders < len(items) && items[folders].IsContainer {
+		folders++
+	}
+	docs := items[folders:]
+	if c.covered >= len(docs) {
+		c.done = true
+		return nil
+	}
+	// Nothing left to learn past the covered rows? Then stop for good.
+	pending := false
+	for _, it := range docs[c.covered:] {
+		if it.Kind == "design" && it.Subtype == "" {
+			pending = true
+			break
+		}
+	}
+	if !pending {
+		c.done = true
+		return nil
+	}
+	at := max(0, m.cursors[colContents]-folders)
+	if c.covered > at+api.ClassifyPageSize {
+		return nil // far enough ahead of the cursor for now
+	}
+	c.inFlight = true
+	limit := min(api.ClassifyPageSize, len(docs)-c.covered)
+	return classifyPageCmd(m.token, m.selectedHubID, c.containerID, c.isProject, limit, c.cursor, m.contentsGen)
 }
 
 func loadDetailsCmd(token, hubID, itemID string) tea.Cmd {
@@ -606,39 +730,47 @@ func loadDetailsCmd(token, hubID, itemID string) tea.Cmd {
 	}
 }
 
-// Per-tab fetch commands. cvid is captured into the message so a stale
+// Per-tab fetch commands. modelID is captured into the message so a stale
 // response that arrives after the user navigated to a different item is
-// still cached under the right ComponentVersion id.
+// still cached under the right root model id.
 
-func loadUsesCmd(token, cvid string) tea.Cmd {
+func loadUsesCmd(token, modelID string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), navRequestTimeout)
 		defer cancel()
-		items, err := api.GetOccurrences(ctx, token, cvid)
-		return usesLoadedMsg{cvid: cvid, items: items, err: err}
+		items, err := api.GetOccurrences(ctx, token, modelID)
+		return usesLoadedMsg{modelID: modelID, items: items, err: err}
 	}
 }
 
 // loadDrawingUsesCmd fetches the source design for a drawing item.
 // "Uses" on a drawing is the design the drawing was made from. The
 // resulting message reuses usesLoadedMsg so the receiver doesn't need
-// to know which underlying API was called — the cvid field carries
+// to know which underlying API was called — the modelID field carries
 // the drawing item's id (acting as the cache key for this code path).
 func loadDrawingUsesCmd(token, hubID, drawingItemID string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), navRequestTimeout)
 		defer cancel()
 		items, err := api.GetDrawingSource(ctx, token, hubID, drawingItemID)
-		return usesLoadedMsg{cvid: drawingItemID, items: items, err: err}
+		return usesLoadedMsg{modelID: drawingItemID, items: items, err: err}
 	}
 }
 
-func loadWhereUsedCmd(token, cvid string) tea.Cmd {
+// whereUsedTimeout bounds a Where Used load. The upstream lookup takes
+// 5–20 s for a design with several ancestors and fails about one time in
+// three, so the usual navigation timeout would end it mid-retry.
+const whereUsedTimeout = 90 * time.Second
+
+// loadWhereUsedCmd fetches the direct parents of a design. The lookup
+// itself is by hub + item id; modelID is only the cache key, so the
+// result lands next to the design's Uses entry.
+func loadWhereUsedCmd(token, hubID, itemID, modelID string) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), navRequestTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), whereUsedTimeout)
 		defer cancel()
-		items, err := api.GetWhereUsed(ctx, token, cvid)
-		return whereUsedLoadedMsg{cvid: cvid, items: items, err: err}
+		items, err := api.GetWhereUsed(ctx, token, hubID, itemID)
+		return whereUsedLoadedMsg{modelID: modelID, itemID: itemID, items: items, err: err}
 	}
 }
 
@@ -714,32 +846,32 @@ func insertInFusionCmd(fileID, expectedProjectAltID, expectedProjectName, expect
 // requestStepCmd issues the GraphQL query that initiates STEP generation
 // (the first call) and reports its current status (subsequent calls). The
 // query is idempotent: APS keeps generating the derivative between calls.
-func requestStepCmd(token, cvid, name string) tea.Cmd {
+func requestStepCmd(token, modelID, name string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		status, signedURL, err := api.RequestSTEPDerivative(ctx, token, cvid)
+		status, signedURL, err := api.RequestSTEPDerivative(ctx, token, modelID)
 		return stepStatusMsg{
 			status:    status,
 			signedURL: signedURL,
 			err:       err,
-			cvid:      cvid,
+			modelID:      modelID,
 			name:      name,
 		}
 	}
 }
 
 // pollStepCmdAfter waits d, then re-issues the STEP status query.
-func pollStepCmdAfter(d time.Duration, token, cvid, name string) tea.Cmd {
+func pollStepCmdAfter(d time.Duration, token, modelID, name string) tea.Cmd {
 	return tea.Tick(d, func(time.Time) tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		status, signedURL, err := api.RequestSTEPDerivative(ctx, token, cvid)
+		status, signedURL, err := api.RequestSTEPDerivative(ctx, token, modelID)
 		return stepStatusMsg{
 			status:    status,
 			signedURL: signedURL,
 			err:       err,
-			cvid:      cvid,
+			modelID:      modelID,
 			name:      name,
 		}
 	})
@@ -840,7 +972,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.selectedHubNameCache = msg.items[0].Name
 			m.loading[colProjects] = true
 			m.loadPinsForCurrentHub()
-			return m, loadProjectsCmd(m.token, msg.items[0].ID)
+			return m, loadProjectsCmd(m.listings, m.token, msg.items[0].ID)
 		}
 		m.state = stateHubSelect
 		m.activeCol = colProjects
@@ -861,27 +993,46 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.selectedProjectAltID = ""
 		return m, nil
 
-	case itemClassifiedMsg:
-		// Late refinements that belong to a folder the user has
-		// already navigated away from are silently dropped — the gen
-		// check is the canonical cancellation mechanism. We also
-		// swallow per-row errors here: a failed classification just
-		// means the row keeps its generic design icon, which is the
-		// graceful-degradation we want.
-		if msg.gen != m.contentsGen || msg.err != nil {
+	case contentsClassifiedMsg:
+		// A page that belongs to a folder the user has already left is
+		// dropped — the gen check is the cancellation mechanism.
+		if msg.gen != m.contentsGen {
 			return m, nil
 		}
-		for i, it := range m.cols[colContents] {
-			if it.ID == msg.itemID {
-				if msg.isAssembly {
-					m.cols[colContents][i].Subtype = "assembly"
-				} else {
-					m.cols[colContents][i].Subtype = "part"
-				}
-				break
+		m.classify.inFlight = false
+		if msg.err != nil {
+			// The tags are decoration: the rows keep their generic
+			// design icon, and this folder is not asked again.
+			m.classify.done = true
+			return m, nil
+		}
+		byID := make(map[string]api.Classification, len(msg.rows))
+		for _, c := range msg.rows {
+			byID[c.ItemID] = c
+			m.classCache[c.ItemID] = c
+		}
+		for i := range m.cols[colContents] {
+			it := &m.cols[colContents][i]
+			if c, ok := byID[it.ID]; ok && it.Kind == "design" {
+				applyClassification(it, c)
 			}
 		}
-		return m, nil
+		m.classify.covered += msg.asked
+		m.classify.cursor = msg.next
+		if msg.next == "" {
+			m.classify.done = true
+		}
+		return m, m.classifyMore()
+
+	case detailsDueMsg:
+		item := m.selectedItem(m.activeCol)
+		if item == nil || item.IsContainer || item.ID != msg.itemID || !m.detailsLoading {
+			return m, nil // the cursor moved on
+		}
+		if _, ok := m.detailsCache[item.ID]; ok {
+			return m, nil
+		}
+		return m, loadDetailsCmd(m.token, m.selectedHubID, item.ID)
 
 	case contentsLoadedMsg:
 		m.loading[colContents] = false
@@ -911,7 +1062,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						// Skip classification on intermediate hops:
 						// these items are about to be replaced by the
 						// next folder's contents anyway.
-						return m, loadItemsCmd(m.token, m.selectedHubID, target.ID)
+						return m, loadItemsCmd(m.listings, m.token, m.selectedHubID, target.ID)
 					}
 				}
 				// Folder chain broken (could happen if APS returned a
@@ -932,11 +1083,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Fire assembly-vs-part classification for every DesignItem in
-		// the freshly-loaded items. Cmds run concurrently under
-		// tea.Batch; api.ClassifyAssembly's package-level semaphore
-		// caps real parallelism so we don't stampede the gateway.
-		classifyCmd := classifyContentsCmd(m.token, msg.items, m.contentsGen)
+		// Tag the designs near the cursor as assembly or part. The
+		// rest are tagged a page at a time as the cursor approaches.
+		classifyCmd := m.startClassify(msg.containerID, msg.isProject)
 
 		// Auto-load details for whatever item the cursor now points at.
 		// Without pendingNav this is index 0 (the original behavior);
@@ -961,28 +1110,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleItemLocation(msg)
 
 	case detailsLoadedMsg:
+		if msg.details != nil && msg.details.ID != "" {
+			m.detailsCache[msg.details.ID] = msg.details
+			// A response for a document the cursor has since left is
+			// kept for later but must not replace what is on screen.
+			if cur := m.selectedItem(m.activeCol); cur != nil && !cur.IsContainer && cur.ID != msg.details.ID {
+				return m, nil
+			}
+		}
 		m.detailsLoading = false
 		m.details = msg.details
 		m.detailsScroll = 0
-		if msg.details != nil && msg.details.ID != "" {
-			m.detailsCache[msg.details.ID] = msg.details
-		}
 		// Reset per-tab error/loading flags — they applied to the
 		// previous selection — and kick off a fetch for the active
-		// tab if it isn't Details and the new cvid isn't cached.
+		// tab if it isn't Details and the new modelID isn't cached.
 		m.resetTabState()
 		return m, m.maybeLoadActiveTab()
 
 	case usesLoadedMsg:
 		if msg.err == nil && m.usesCache != nil {
-			m.usesCache[msg.cvid] = msg.items
+			m.usesCache[msg.modelID] = msg.items
 		}
 		// usesCacheKey() returns whatever string the active item uses
-		// to key its Uses entry — DesignItem.RootComponentVersionID
+		// to key its Uses entry — DesignItem.RootModelID
 		// for designs, DesignItem.ID for drawings. The response's
-		// msg.cvid carries the same string the load command sent, so
+		// msg.modelID carries the same string the load command sent, so
 		// matching here confirms the response is for the current item.
-		if m.details != nil && m.usesCacheKey() == msg.cvid {
+		if m.details != nil && m.usesCacheKey() == msg.modelID {
 			m.tabLoading[tabUses] = false
 			if msg.err != nil {
 				m.tabErr[tabUses] = msg.err.Error()
@@ -994,9 +1148,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case whereUsedLoadedMsg:
 		if msg.err == nil && m.whereUsedCache != nil {
-			m.whereUsedCache[msg.cvid] = msg.items
+			m.whereUsedCache[msg.modelID] = msg.items
 		}
-		if m.details != nil && m.details.RootComponentVersionID == msg.cvid {
+		if m.details != nil && m.details.RootModelID == msg.modelID {
 			m.tabLoading[tabWhereUsed] = false
 			if msg.err != nil {
 				m.tabErr[tabWhereUsed] = msg.err.Error()
@@ -1057,7 +1211,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		default:
 			// PENDING (or any other transient state) — keep polling.
 			m.statusMsg = "Generating STEP for " + msg.name + "… (this may take a moment)"
-			return m, pollStepCmdAfter(2*time.Second, m.token, msg.cvid, msg.name)
+			return m, pollStepCmdAfter(2*time.Second, m.token, msg.modelID, msg.name)
 		}
 
 	case stepDoneMsg:
@@ -1631,7 +1785,7 @@ func (m Model) clickBreadcrumb(h crumbHit) (Model, tea.Cmd) {
 		m.loading[colContents] = true
 		m.details = nil
 		m.detailsScroll = 0
-		return m, loadProjectContentsCmd(m.token, proj.ID)
+		return m, loadProjectContentsCmd(m.listings, m.token, proj.ID)
 
 	case "folder":
 		if h.index < 0 || h.index >= len(m.folderStack) {
@@ -1645,7 +1799,7 @@ func (m Model) clickBreadcrumb(h crumbHit) (Model, tea.Cmd) {
 		m.loading[colContents] = true
 		m.details = nil
 		m.detailsScroll = 0
-		return m, loadItemsCmd(m.token, m.selectedHubID, target.id)
+		return m, loadItemsCmd(m.listings, m.token, m.selectedHubID, target.id)
 	}
 	return m, nil
 }
@@ -1662,12 +1816,12 @@ func (m Model) navigateLeft() (Model, tea.Cmd) {
 			m.loading[colContents] = true
 			if len(m.folderStack) > 0 {
 				// Reload the folder that's now on top of the stack.
-				return m, loadItemsCmd(m.token, m.selectedHubID, m.folderStack[len(m.folderStack)-1].id)
+				return m, loadItemsCmd(m.listings, m.token, m.selectedHubID, m.folderStack[len(m.folderStack)-1].id)
 			}
 			// Back to project root folders.
 			proj := m.selectedItem(colProjects)
 			if proj != nil {
-				return m, loadProjectContentsCmd(m.token, proj.ID)
+				return m, loadProjectContentsCmd(m.listings, m.token, proj.ID)
 			}
 			m.loading[colContents] = false
 		} else {
@@ -1692,7 +1846,7 @@ func (m Model) navigateRight() (Model, tea.Cmd) {
 		m.cols[colContents] = nil
 		m.folderStack = nil
 		m.loading[colContents] = true
-		return m, loadProjectContentsCmd(m.token, item.ID)
+		return m, loadProjectContentsCmd(m.listings, m.token, item.ID)
 
 	case colContents:
 		item := m.selectedItem(colContents)
@@ -1704,7 +1858,7 @@ func (m Model) navigateRight() (Model, tea.Cmd) {
 			m.folderStack = append(m.folderStack, breadcrumbEntry{id: item.ID, name: item.Name})
 			m.cols[colContents] = nil
 			m.loading[colContents] = true
-			return m, loadItemsCmd(m.token, m.selectedHubID, item.ID)
+			return m, loadItemsCmd(m.listings, m.token, m.selectedHubID, item.ID)
 		}
 		// Non-container: details already visible, no-op for right arrow.
 	}
@@ -1715,7 +1869,7 @@ func (m Model) navigateRight() (Model, tea.Cmd) {
 // selected item. The order is the same as the detailsTab enum so the
 // strip renders left-to-right consistently across item types:
 //
-//   - DesignItem with a tipRootComponentVersion → all four tabs
+//   - DesignItem with a tipRootModel → all four tabs
 //     (Details, Uses, Where Used, Drawings).
 //   - DrawingItem → Details + Uses (the source design). Where Used
 //     and Drawings don't apply to drawings.
@@ -1727,7 +1881,7 @@ func (m Model) availableTabs() []detailsTab {
 	}
 	switch m.details.Typename {
 	case "DesignItem":
-		if m.details.RootComponentVersionID != "" {
+		if m.details.RootModelID != "" {
 			return []detailsTab{tabDetails, tabUses, tabWhereUsed, tabDrawings}
 		}
 	case "DrawingItem":
@@ -1803,8 +1957,8 @@ func (m *Model) resetTabState() {
 // usesCacheKey returns the cache lookup key for the Uses tab. Two
 // item types use this tab and they key their results differently:
 //
-//   - DesignItem: keyed by tipRootComponentVersion.id, because the
-//     underlying GraphQL query is rooted at that componentVersion.
+//   - DesignItem: keyed by tipRootModel.id, because the
+//     underlying GraphQL query is rooted at that model.
 //   - DrawingItem: keyed by the DrawingItem lineage URN, because the
 //     drawing's source is stable across the item's versions.
 //
@@ -1817,7 +1971,7 @@ func (m Model) usesCacheKey() string {
 	if m.details.Typename == "DrawingItem" {
 		return m.details.ID
 	}
-	return m.details.RootComponentVersionID
+	return m.details.RootModelID
 }
 
 // currentTabRowCount returns the number of rows in the active
@@ -1827,14 +1981,14 @@ func (m Model) currentTabRowCount() int {
 	if m.details == nil {
 		return 0
 	}
-	cvid := m.details.RootComponentVersionID
+	modelID := m.details.RootModelID
 	switch m.detailsTab {
 	case tabUses:
 		return len(m.usesCache[m.usesCacheKey()])
 	case tabWhereUsed:
-		return len(m.whereUsedCache[cvid])
+		return len(m.whereUsedCache[modelID])
 	case tabDrawings:
-		// Drawings cache is keyed by DesignItem.id, not cvid — see
+		// Drawings cache is keyed by DesignItem.id, not modelID — see
 		// loadDrawingsCmd / GetDrawingsForDesign for why.
 		return len(m.drawingsCache[m.details.ID])
 	}
@@ -1850,7 +2004,7 @@ func (m Model) showInLocation() (Model, tea.Cmd) {
 	if !m.tabsAvailable() || m.detailsTab == tabDetails || m.details == nil {
 		return m, nil
 	}
-	cvid := m.details.RootComponentVersionID
+	modelID := m.details.RootModelID
 	cur := m.tabCursors[m.detailsTab]
 	var targetID, targetName string
 	switch m.detailsTab {
@@ -1865,7 +2019,7 @@ func (m Model) showInLocation() (Model, tea.Cmd) {
 			targetName = items[cur].Name
 		}
 	case tabWhereUsed:
-		items := m.whereUsedCache[cvid]
+		items := m.whereUsedCache[modelID]
 		if cur < 0 || cur >= len(items) {
 			return m, nil
 		}
@@ -1934,7 +2088,7 @@ func (m Model) handleItemLocation(msg itemLocationLoadedMsg) (Model, tea.Cmd) {
 	// the existing details auto-load instead of staying on a tab whose
 	// list is about to become stale anyway.
 	m.detailsTab = tabDetails
-	return m, loadProjectContentsCmd(m.token, loc.ProjectID)
+	return m, loadProjectContentsCmd(m.listings, m.token, loc.ProjectID)
 }
 
 // maybeLoadActiveTab returns a fetch command for the active tab if its
@@ -1968,22 +2122,22 @@ func (m *Model) maybeLoadActiveTab() tea.Cmd {
 	case tabWhereUsed:
 		// Where Used only applies to DesignItems; the strip hides this
 		// tab for other item types so we shouldn't even reach here in
-		// those cases. The empty-cvid guard is defensive.
-		cvid := m.details.RootComponentVersionID
-		if cvid == "" {
+		// those cases. The empty-modelID guard is defensive.
+		modelID := m.details.RootModelID
+		if modelID == "" {
 			return nil
 		}
-		if _, ok := m.whereUsedCache[cvid]; ok {
+		if _, ok := m.whereUsedCache[modelID]; ok {
 			m.tabLoading[tabWhereUsed] = false
 			m.tabErr[tabWhereUsed] = ""
 			return nil
 		}
 		m.tabLoading[tabWhereUsed] = true
 		m.tabErr[tabWhereUsed] = ""
-		return loadWhereUsedCmd(m.token, cvid)
+		return loadWhereUsedCmd(m.token, m.selectedHubID, m.details.ID, modelID)
 	case tabDrawings:
 		// Drawings cache + load are keyed by DesignItem.id (lineage),
-		// not cvid — see GetDrawingsForDesign for the rationale.
+		// not modelID — see GetDrawingsForDesign for the rationale.
 		itemID := m.details.ID
 		if _, ok := m.drawingsCache[itemID]; ok {
 			m.tabLoading[tabDrawings] = false
@@ -2002,7 +2156,7 @@ func (m *Model) maybeLoadActiveTab() tea.Cmd {
 // they're served synchronously and no API call is made. The active
 // details-pane tab (preserved across item changes) is re-evaluated for
 // the new selection — if it's a non-Details tab and that data isn't
-// cached for the new component version, an additional fetch fires.
+// cached for the new root model, an additional fetch fires.
 func (m *Model) maybeLoadDetails() tea.Cmd {
 	item := m.selectedItem(m.activeCol)
 	if item == nil || item.IsContainer {
@@ -2011,15 +2165,36 @@ func (m *Model) maybeLoadDetails() tea.Cmd {
 		m.resetTabState()
 		return nil
 	}
+	more := m.classifyMore()
 	if cached, ok := m.detailsCache[item.ID]; ok && cached != nil {
 		m.details = cached
 		m.detailsLoading = false
 		m.resetTabState()
-		return m.maybeLoadActiveTab()
+		return batchCmds(m.maybeLoadActiveTab(), more)
 	}
 	m.detailsLoading = true
 	m.resetTabState()
-	return loadDetailsCmd(m.token, m.selectedHubID, item.ID)
+	id := item.ID
+	due := tea.Tick(detailsDelay, func(time.Time) tea.Msg { return detailsDueMsg{itemID: id} })
+	return batchCmds(due, more)
+}
+
+// batchCmds is tea.Batch that hands back a lone command as it is, so a
+// single command keeps its identity for callers and tests.
+func batchCmds(cmds ...tea.Cmd) tea.Cmd {
+	var live []tea.Cmd
+	for _, c := range cmds {
+		if c != nil {
+			live = append(live, c)
+		}
+	}
+	switch len(live) {
+	case 0:
+		return nil
+	case 1:
+		return live[0]
+	}
+	return tea.Batch(live...)
 }
 
 // openInBrowser opens the selected document's permalink in the default
@@ -2152,10 +2327,10 @@ func (m Model) projectNameByID(projectID string) string {
 
 // downloadStep starts the STEP-translation + download workflow for the
 // currently selected design. Like [o], it requires the details panel to
-// be loaded so we have the tipRootComponentVersion id needed to ask the
+// be loaded so we have the tipRootModel id needed to ask the
 // MFG Data Model API for a STEP derivative. STEP export is only valid
 // for DesignItems (drawings, configured designs and basic items aren't
-// supported by the componentVersion-derivatives endpoint here).
+// supported by the model-derivatives endpoint here).
 //
 // The translation is asynchronous: this function dispatches the initial
 // GraphQL request and the Update loop drives polling + the eventual
@@ -2181,13 +2356,13 @@ func (m Model) downloadStep() (Model, tea.Cmd) {
 		m.statusMsg = "STEP download is only supported for designs"
 		return m, nil
 	}
-	if m.details.RootComponentVersionID == "" {
-		m.statusMsg = "No component version available for this design"
+	if m.details.RootModelID == "" {
+		m.statusMsg = "No root model available for this design"
 		return m, nil
 	}
 	m.downloadInProgress = true
 	m.statusMsg = "Requesting STEP translation for " + m.details.Name + "…"
-	return m, requestStepCmd(m.token, m.details.RootComponentVersionID, m.details.Name)
+	return m, requestStepCmd(m.token, m.details.RootModelID, m.details.Name)
 }
 
 // selectedHubName returns the display name of the currently-selected hub,
@@ -2203,9 +2378,11 @@ func (m Model) selectedHubName() string {
 // [r] expects fresh data, not whatever was last cached).
 func (m Model) refresh() (Model, tea.Cmd) {
 	m.detailsCache = make(map[string]*api.ItemDetails)
+	m.classCache = make(map[string]api.Classification)
 	m.usesCache = make(map[string][]api.ComponentRef)
 	m.whereUsedCache = make(map[string][]api.ComponentRef)
 	m.drawingsCache = make(map[string][]api.DrawingRef)
+	m.listings.clear()
 	m.detailsTab = tabDetails
 	m.resetTabState()
 	m.pendingNav = nil
@@ -2216,7 +2393,7 @@ func (m Model) refresh() (Model, tea.Cmd) {
 		}
 		m.cols[colProjects] = nil
 		m.loading[colProjects] = true
-		return m, loadProjectsCmd(m.token, m.selectedHubID)
+		return m, loadProjectsCmd(m.listings, m.token, m.selectedHubID)
 
 	case colContents:
 		if len(m.folderStack) > 0 {
@@ -2224,7 +2401,7 @@ func (m Model) refresh() (Model, tea.Cmd) {
 			entry := m.folderStack[len(m.folderStack)-1]
 			m.cols[colContents] = nil
 			m.loading[colContents] = true
-			return m, loadItemsCmd(m.token, m.selectedHubID, entry.id)
+			return m, loadItemsCmd(m.listings, m.token, m.selectedHubID, entry.id)
 		}
 		proj := m.selectedItem(colProjects)
 		if proj == nil {
@@ -2232,7 +2409,7 @@ func (m Model) refresh() (Model, tea.Cmd) {
 		}
 		m.cols[colContents] = nil
 		m.loading[colContents] = true
-		return m, loadProjectContentsCmd(m.token, proj.ID)
+		return m, loadProjectContentsCmd(m.listings, m.token, proj.ID)
 	}
 	return m, nil
 }
@@ -2255,7 +2432,7 @@ func (m Model) selectHub() (Model, tea.Cmd) {
 	m.details = nil
 	m.folderStack = nil
 	m.loadPinsForCurrentHub()
-	// Reset details-pane tabs on hub change. The component-version IDs in
+	// Reset details-pane tabs on hub change. The root-model IDs in
 	// the per-tab caches belong to the previous hub's projects and aren't
 	// reachable from the new hub anyway.
 	m.detailsTab = tabDetails
@@ -2264,7 +2441,7 @@ func (m Model) selectHub() (Model, tea.Cmd) {
 	m.usesCache = make(map[string][]api.ComponentRef)
 	m.whereUsedCache = make(map[string][]api.ComponentRef)
 	m.drawingsCache = make(map[string][]api.DrawingRef)
-	return m, loadProjectsCmd(m.token, hub.ID)
+	return m, loadProjectsCmd(m.listings, m.token, hub.ID)
 }
 
 // adjustHubScroll keeps the hub cursor visible in the overlay.
@@ -2398,7 +2575,7 @@ func (m Model) navigateToPinnedProject(p pins.Pin) (Model, tea.Cmd) {
 			m.details = nil
 			m.detailsScroll = 0
 			m.detailsTab = tabDetails
-			return m, loadProjectContentsCmd(m.token, proj.ID)
+			return m, loadProjectContentsCmd(m.listings, m.token, proj.ID)
 		}
 	}
 	m.statusMsg = "Project not in current hub: " + p.Name
@@ -2442,7 +2619,7 @@ func (m Model) navigateToPinnedFolder(p pins.Pin) (Model, tea.Cmd) {
 		folderRefs[i] = api.FolderRef{ID: f.ID, Name: f.Name}
 	}
 	m.pendingNav = &pendingNavState{folders: folderRefs}
-	return m, loadProjectContentsCmd(m.token, proj.ID)
+	return m, loadProjectContentsCmd(m.listings, m.token, proj.ID)
 }
 
 // selectedItem returns a pointer to the item at the cursor in a given column, or nil.
@@ -2863,6 +3040,7 @@ func (m Model) recoverFromError() (Model, tea.Cmd) {
 	m.detailsLoading = false
 	m.detailsScroll = 0
 	m.detailsCache = make(map[string]*api.ItemDetails)
+	m.classCache = make(map[string]api.Classification)
 	m.statusMsg = ""
 	m.state = stateLoading
 	return m, tea.Batch(m.spinner.Tick, checkTokensCmd(m.clientID, m.clientSecret))
@@ -2972,6 +3150,11 @@ func (m Model) viewBrowser() string {
 	}
 	if m.statusMsg != "" {
 		headerParts += "  " + m.statusMsg
+	}
+	// Requests held back by the API's per-minute quota look like a
+	// hang otherwise; say what the wait is.
+	if _, paused, _ := api.Quota(); paused > 0 {
+		headerParts += fmt.Sprintf("  API rate limit reached, resuming in %ds", int(paused.Seconds())+1)
 	}
 	header := lipgloss.NewStyle().MaxWidth(m.width).Render(
 		styleHeader.Render(headerParts),
@@ -3243,7 +3426,7 @@ func (m Model) viewDetailsColumn(width, height int, sc *styleCache) string {
 		} else {
 			hint = "[u] web  [o] Fusion  [i] insert"
 			// [shift+d] download is only meaningful for designs — drawings and other
-			// item kinds don't have a component version we can hand to the
+			// item kinds don't have a root model we can hand to the
 			// STEP derivative endpoint.
 			if m.details.Typename == "DesignItem" {
 				hint += "  [shift+d] step"
@@ -3302,7 +3485,7 @@ func (m Model) tabContentLines(width, visibleH int, sc *styleCache) []string {
 	if m.details == nil {
 		return []string{sc.itemDimDetails.Render("No item selected")}
 	}
-	cvid := m.details.RootComponentVersionID
+	modelID := m.details.RootModelID
 	tab := m.detailsTab
 
 	if m.tabLoading[tab] {
@@ -3330,12 +3513,12 @@ func (m Model) tabContentLines(width, visibleH int, sc *styleCache) []string {
 		}
 		return componentRefLines(items, cursor, scroll, visibleH, width)
 	case tabWhereUsed:
-		items, ok := m.whereUsedCache[cvid]
+		items, ok := m.whereUsedCache[modelID]
 		if !ok {
 			return []string{sc.itemDimDetails.Render("(not loaded)")}
 		}
 		if len(items) == 0 {
-			return []string{sc.itemDimDetails.Render("Not referenced by any other design")}
+			return []string{sc.itemDimDetails.Render("Not used in any other design")}
 		}
 		return componentRefLines(items, cursor, scroll, visibleH, width)
 	case tabDrawings:
@@ -3365,14 +3548,25 @@ func componentRefLines(refs []api.ComponentRef, cursor, scroll, visibleH, width 
 		if head == "" {
 			head = r.DesignItemName
 		}
+		// Where Used can return an item the API cannot read (every
+		// field null); keep the row visible instead of a blank line.
+		if head == "" {
+			head = "(unnamed item)"
+		}
+		var tags []string
 		if r.PartNumber != "" && r.PartNumber != head {
-			head = head + "  " + styleDetailKey.Render(r.PartNumber)
+			tags = append(tags, r.PartNumber)
+		}
+		// Where Used lists direct parents. A row that could not be
+		// confirmed as one is listed too, and says so.
+		if r.Kind != "" && r.Relation == "" {
+			tags = append(tags, "unconfirmed")
 		}
 		primary := styleItemNormal
 		if i == cursor {
 			primary = styleItemSelected
 		}
-		lines = append(lines, primary.Render(truncate(head, width)))
+		lines = append(lines, refHeadLine(head, tags, primary, width))
 		if len(lines) >= visibleH {
 			break
 		}
@@ -3381,6 +3575,30 @@ func componentRefLines(refs []api.ComponentRef, cursor, scroll, visibleH, width 
 		}
 	}
 	return lines
+}
+
+// refHeadLine lays out a row's name followed by its tags within width.
+// The fit is worked out on the plain text and the styles applied after:
+// truncating an already-styled string counts its colour codes as
+// columns and clips the trailing tags off a row that had room for them.
+// When space is short the name gives way first, down to a few
+// characters, so the tags (which are what tell rows apart) survive.
+// width is the content width; like every other row, the rendered line
+// is two columns wider for the name style's padding.
+func refHeadLine(name string, tags []string, nameStyle lipgloss.Style, width int) string {
+	if len(tags) == 0 {
+		return nameStyle.Render(truncateDisplay(name, width))
+	}
+	// The name style pads one column each side; its right pad plus this
+	// leading space make the two-space gap before the first tag.
+	const minName = 8
+	tagText := " " + strings.Join(tags, "  ")
+	nameW := width - lipgloss.Width(tagText) - 1
+	if nameW < minName {
+		nameW = min(minName, width)
+		tagText = truncateDisplay(tagText, width-nameW-1)
+	}
+	return nameStyle.Render(truncateDisplay(name, nameW)) + styleDetailKey.Render(tagText)
 }
 
 // drawingRefLines renders a windowed list of DrawingRef rows. Same
@@ -3497,12 +3715,12 @@ func buildDetailLines(d *api.ItemDetails, width int, sc *styleCache) []string {
 	// Version history
 	if len(d.Versions) > 0 {
 		add(heading("Versions"))
-		for i := len(d.Versions) - 1; i >= 0; i-- {
-			if len(d.Versions)-1-i >= 10 {
+		// d.Versions is newest first; show the ten most recent.
+		for i, v := range d.Versions {
+			if i >= 10 {
 				add(styleItemDim.Render(fmt.Sprintf("  … %d more", len(d.Versions)-10)))
 				break
 			}
-			v := d.Versions[i]
 			date := ""
 			if !v.CreatedOn.IsZero() {
 				date = v.CreatedOn.Format("Jan 02 2006")

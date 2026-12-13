@@ -134,3 +134,18 @@ func TestHandleSetPort_UnchangedIsNoOp(t *testing.T) {
 	default:
 	}
 }
+
+func TestBrowserURL(t *testing.T) {
+	cases := map[string]string{
+		"0.0.0.0:8080":   "http://localhost:8080/",
+		":9000":          "http://localhost:9000/",
+		"[::]:8080":      "http://localhost:8080/",
+		"127.0.0.1:8080": "http://127.0.0.1:8080/",
+		"10.0.0.5:8080":  "http://10.0.0.5:8080/",
+	}
+	for addr, want := range cases {
+		if got := browserURL(addr); got != want {
+			t.Errorf("browserURL(%q) = %q, want %q", addr, got, want)
+		}
+	}
+}

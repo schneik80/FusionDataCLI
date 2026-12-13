@@ -61,7 +61,10 @@ graph TD
 | `fusion` | 75% | 84.2% |
 | `api` | 65% | ~70% |
 | `pins` | 70% | ~85% |
+| `audit` | — | ~87% |
 | `ui` | 30% | ~40% |
+
+`audit` (the `-mfgdm-report` crawler) is tested against an in-memory fake hub (`audit/fake_test.go`) that answers the crawler's aliased queries, enforces the API's 1000-points-per-query limit and a points-per-minute quota, and injects 429s, 5xx, failing lists, null rows and forbidden folders. It runs on a fake clock, so pacing and backoff tests take no real time. The key test, `TestCrawl_ThrottlingLosesNothing`, crawls the same hub with and without throttling and requires identical findings.
 
 UI is intentionally lower because View() rendering is exercised by humans; the L3 tests cover the state-machine transitions that *drive* View() but don't assert on the styled output. Don't chase UI coverage by writing pixel-snapshot tests — they break on every theme tweak and don't catch logic bugs.
 
@@ -75,13 +78,13 @@ Two helpers live in `internal/testutil/`. Both auto-clean via `t.Cleanup`, so ca
 
 ```go
 srv := testutil.GraphQLServer(t, func(req testutil.GraphQLRequest) testutil.GraphQLResponse {
-    if !strings.Contains(req.Query, "occurrences(pagination") {
-        t.Errorf("query missing occurrences field: %q", req.Query)
+    if !strings.Contains(req.Query, "assemblyRelations(depth: 1, pagination") {
+        t.Errorf("query missing depth-1 assemblyRelations: %q", req.Query)
     }
     return testutil.GraphQLResponse{Data: map[string]any{
-        "componentVersion": map[string]any{
-            "occurrences": map[string]any{
-                "pagination": map[string]any{"cursor": ""},
+        "model": map[string]any{
+            "assemblyRelations": map[string]any{
+                "pagination": map[string]any{"cursor": nil},
                 "results":    []map[string]any{ /* ... */ },
             },
         },
@@ -144,8 +147,8 @@ This returns a closure that restores the prior value, so parallel-safe `t.Cleanu
 | Pattern | Used for | Example |
 |---|---|---|
 | `TestThing_DoesX` | Pure unit on `Thing` | `TestNavItemFromTypename`, `TestSanitizeHubID` |
-| `TestFunc_HappyPath` | The clean success path | `TestGqlQuery_HappyPath`, `TestClassifyAssembly_Part` |
-| `TestFunc_<Edge>` | A specific edge case | `TestGqlQuery_401_Wraps`, `TestClassifyAssembly_EmptyID`, `TestMigrateLegacy_DropsHubless` |
+| `TestFunc_HappyPath` | The clean success path | `TestGqlQuery_HappyPath`, `TestClassifyContents_Folder` |
+| `TestFunc_<Edge>` | A specific edge case | `TestGqlQuery_401_Wraps`, `TestClassifyContents_Errors`, `TestMigrateLegacy_DropsHubless` |
 | `TestUpdate_<Msg>_<Effect>` | Bubble Tea Update on a specific message | `TestUpdate_TabSelect_DispatchesLoad`, `TestUpdate_ItemClassified_StaleGenDropped`, `TestUpdate_ContentsLoaded_FansOutClassifyCmds` |
 | `TestHandle<X>_<Effect>` | A direct call to a handler method | `TestHandleItemLocation_CrossHub`, `TestHandleItemLocation_DrillsFolders` |
 | `TestView_<Scenario>_NoCrash` | Render-doesn't-panic tests across terminal sizes | `TestView_AfterHubSelect_NoCrash` |

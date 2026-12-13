@@ -39,14 +39,16 @@ type SetPortResponse struct {
 
 // ItemDTO mirrors api.NavItem — a navigable node (hub/project/folder/design/…).
 type ItemDTO struct {
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	Kind               string `json:"kind"`
-	AltID              string `json:"altId,omitempty"`
-	WebURL             string `json:"webUrl,omitempty"`
-	IsContainer        bool   `json:"isContainer"`
-	ComponentVersionID string `json:"componentVersionId,omitempty"`
-	Subtype            string `json:"subtype,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	AltID       string `json:"altId,omitempty"`
+	WebURL      string `json:"webUrl,omitempty"`
+	IsContainer bool   `json:"isContainer"`
+	// ModelID is the design's root model id. Item lists leave it empty (it
+	// costs query points per row); classify and details supply it.
+	ModelID string `json:"modelId,omitempty"`
+	Subtype string `json:"subtype,omitempty"`
 }
 
 // ContentsDTO is the combined folders+items payload for GET /api/projects/contents.
@@ -65,24 +67,24 @@ type VersionDTO struct {
 
 // DetailsDTO mirrors api.ItemDetails — the rich metadata for one item.
 type DetailsDTO struct {
-	ID                     string       `json:"id"`
-	Name                   string       `json:"name"`
-	Typename               string       `json:"typename"`
-	Size                   string       `json:"size,omitempty"`
-	MimeType               string       `json:"mimeType,omitempty"`
-	ExtensionType          string       `json:"extensionType,omitempty"`
-	FusionWebURL           string       `json:"fusionWebUrl,omitempty"`
-	CreatedOn              string       `json:"createdOn,omitempty"`
-	CreatedBy              string       `json:"createdBy,omitempty"`
-	ModifiedOn             string       `json:"modifiedOn,omitempty"`
-	ModifiedBy             string       `json:"modifiedBy,omitempty"`
-	VersionNumber          int          `json:"versionNumber"`
-	PartNumber             string       `json:"partNumber,omitempty"`
-	PartDesc               string       `json:"partDesc,omitempty"`
-	Material               string       `json:"material,omitempty"`
-	IsMilestone            bool         `json:"isMilestone"`
-	RootComponentVersionID string       `json:"rootComponentVersionId,omitempty"`
-	Versions               []VersionDTO `json:"versions"`
+	ID            string       `json:"id"`
+	Name          string       `json:"name"`
+	Typename      string       `json:"typename"`
+	Size          string       `json:"size,omitempty"`
+	MimeType      string       `json:"mimeType,omitempty"`
+	ExtensionType string       `json:"extensionType,omitempty"`
+	FusionWebURL  string       `json:"fusionWebUrl,omitempty"`
+	CreatedOn     string       `json:"createdOn,omitempty"`
+	CreatedBy     string       `json:"createdBy,omitempty"`
+	ModifiedOn    string       `json:"modifiedOn,omitempty"`
+	ModifiedBy    string       `json:"modifiedBy,omitempty"`
+	VersionNumber int          `json:"versionNumber"`
+	PartNumber    string       `json:"partNumber,omitempty"`
+	PartDesc      string       `json:"partDesc,omitempty"`
+	Material      string       `json:"material,omitempty"`
+	IsMilestone   bool         `json:"isMilestone"`
+	RootModelID   string       `json:"rootModelId,omitempty"`
+	Versions      []VersionDTO `json:"versions"`
 }
 
 // ComponentRefDTO mirrors api.ComponentRef — a row in the Uses / Where Used tab.
@@ -95,6 +97,11 @@ type ComponentRefDTO struct {
 	DesignItemID   string `json:"designItemId,omitempty"`
 	DesignItemName string `json:"designItemName,omitempty"`
 	FusionWebURL   string `json:"fusionWebUrl,omitempty"`
+	// Kind and Relation are set on Where Used rows only: kind is "design" |
+	// "configured" | "unknown"; relation is "direct", or empty when the row
+	// could not be checked (listed anyway, shown as unconfirmed).
+	Kind     string `json:"kind,omitempty"`
+	Relation string `json:"relation,omitempty"`
 }
 
 // DrawingRefDTO mirrors api.DrawingRef — a row in the Drawings tab.
@@ -122,11 +129,19 @@ type LocationDTO struct {
 	FolderPath   []FolderRefDTO `json:"folderPath"`
 }
 
-// ClassifyDTO is the GET /api/items/classify result for one design row.
+// ClassifyDTO is one design row of a classify page.
 type ClassifyDTO struct {
-	ComponentVersionID string `json:"componentVersionId"`
-	IsAssembly         bool   `json:"isAssembly"`
-	Subtype            string `json:"subtype"` // "assembly" | "part"
+	ItemID     string `json:"itemId"`
+	ModelID    string `json:"modelId"`
+	IsAssembly bool   `json:"isAssembly"`
+	Subtype    string `json:"subtype"` // "assembly" | "part"
+}
+
+// ClassifyPageDTO is the GET /api/items/classify result: one page of a
+// container's designs, plus the cursor for the next page ("" when done).
+type ClassifyPageDTO struct {
+	Rows []ClassifyDTO `json:"rows"`
+	Next string        `json:"next,omitempty"`
 }
 
 // ThumbnailDTO is the GET /api/items/thumbnail result. Generation is async, so
@@ -187,14 +202,14 @@ func fmtTime(t time.Time) string {
 
 func itemDTO(n api.NavItem) ItemDTO {
 	return ItemDTO{
-		ID:                 n.ID,
-		Name:               n.Name,
-		Kind:               n.Kind,
-		AltID:              n.AltID,
-		WebURL:             n.WebURL,
-		IsContainer:        n.IsContainer,
-		ComponentVersionID: n.ComponentVersionID,
-		Subtype:            n.Subtype,
+		ID:          n.ID,
+		Name:        n.Name,
+		Kind:        n.Kind,
+		AltID:       n.AltID,
+		WebURL:      n.WebURL,
+		IsContainer: n.IsContainer,
+		ModelID:     n.RootModelID,
+		Subtype:     n.Subtype,
 	}
 }
 
@@ -208,24 +223,24 @@ func itemDTOs(ns []api.NavItem) []ItemDTO {
 
 func detailsDTO(d *api.ItemDetails) DetailsDTO {
 	dto := DetailsDTO{
-		ID:                     d.ID,
-		Name:                   d.Name,
-		Typename:               d.Typename,
-		Size:                   d.Size,
-		MimeType:               d.MimeType,
-		ExtensionType:          d.ExtensionType,
-		FusionWebURL:           d.FusionWebURL,
-		CreatedOn:              fmtTime(d.CreatedOn),
-		CreatedBy:              d.CreatedBy,
-		ModifiedOn:             fmtTime(d.ModifiedOn),
-		ModifiedBy:             d.ModifiedBy,
-		VersionNumber:          d.VersionNumber,
-		PartNumber:             d.PartNumber,
-		PartDesc:               d.PartDesc,
-		Material:               d.Material,
-		IsMilestone:            d.IsMilestone,
-		RootComponentVersionID: d.RootComponentVersionID,
-		Versions:               make([]VersionDTO, 0, len(d.Versions)),
+		ID:            d.ID,
+		Name:          d.Name,
+		Typename:      d.Typename,
+		Size:          d.Size,
+		MimeType:      d.MimeType,
+		ExtensionType: d.ExtensionType,
+		FusionWebURL:  d.FusionWebURL,
+		CreatedOn:     fmtTime(d.CreatedOn),
+		CreatedBy:     d.CreatedBy,
+		ModifiedOn:    fmtTime(d.ModifiedOn),
+		ModifiedBy:    d.ModifiedBy,
+		VersionNumber: d.VersionNumber,
+		PartNumber:    d.PartNumber,
+		PartDesc:      d.PartDesc,
+		Material:      d.Material,
+		IsMilestone:   d.IsMilestone,
+		RootModelID:   d.RootModelID,
+		Versions:      make([]VersionDTO, 0, len(d.Versions)),
 	}
 	for _, v := range d.Versions {
 		dto.Versions = append(dto.Versions, VersionDTO{
@@ -250,6 +265,8 @@ func componentRefDTOs(refs []api.ComponentRef) []ComponentRefDTO {
 			DesignItemID:   r.DesignItemID,
 			DesignItemName: r.DesignItemName,
 			FusionWebURL:   r.FusionWebURL,
+			Kind:           r.Kind,
+			Relation:       r.Relation,
 		})
 	}
 	return out
@@ -265,6 +282,23 @@ func drawingRefDTOs(refs []api.DrawingRef) []DrawingRefDTO {
 			ModifiedOn:    fmtTime(r.ModifiedOn),
 			ModifiedBy:    r.ModifiedBy,
 			FusionWebURL:  r.FusionWebURL,
+		})
+	}
+	return out
+}
+
+func classifyPageDTO(rows []api.Classification, next string) ClassifyPageDTO {
+	out := ClassifyPageDTO{Rows: make([]ClassifyDTO, 0, len(rows)), Next: next}
+	for _, c := range rows {
+		subtype := "part"
+		if c.IsAssembly {
+			subtype = "assembly"
+		}
+		out.Rows = append(out.Rows, ClassifyDTO{
+			ItemID:     c.ItemID,
+			ModelID:    c.RootModelID,
+			IsAssembly: c.IsAssembly,
+			Subtype:    subtype,
 		})
 	}
 	return out

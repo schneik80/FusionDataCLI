@@ -9,9 +9,9 @@ import (
 
 func TestHandleThumbnailImage_ServesCachedBytes(t *testing.T) {
 	s := &Server{logger: quietLogger(), thumbs: newThumbCache(8, time.Minute)}
-	s.thumbs.putImage("cv-1", []byte("PNGDATA"), "image/png")
+	s.thumbs.putImage("model-1", []byte("PNGDATA"), "image/png")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/items/thumbnail/image?cvId=cv-1", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/items/thumbnail/image?modelId=model-1", nil)
 	rec := httptest.NewRecorder()
 	s.handleThumbnailImage(rec, req)
 
@@ -26,7 +26,7 @@ func TestHandleThumbnailImage_ServesCachedBytes(t *testing.T) {
 	}
 }
 
-func TestHandleThumbnailImage_MissingCvId(t *testing.T) {
+func TestHandleThumbnailImage_MissingModelID(t *testing.T) {
 	s := &Server{logger: quietLogger(), thumbs: newThumbCache(8, time.Minute)}
 	req := httptest.NewRequest(http.MethodGet, "/api/items/thumbnail/image", nil)
 	rec := httptest.NewRecorder()

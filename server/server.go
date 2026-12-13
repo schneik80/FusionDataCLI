@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/schneik80/FusionDataCLI/api"
+	"github.com/schneik80/FusionDataCLI/auth"
 	"github.com/schneik80/FusionDataCLI/config"
 	"github.com/schneik80/FusionDataCLI/pins"
 )
@@ -32,9 +33,12 @@ type Options struct {
 	Addr         string
 	AddrExplicit bool
 	Dev          bool
-	Config       *config.Config
-	CfgErr       error
-	Version      string
+	// NoBrowser suppresses opening the web UI in the default system browser
+	// once the server is listening (for headless hosts and services).
+	NoBrowser bool
+	Config    *config.Config
+	CfgErr    error
+	Version   string
 }
 
 // Server holds the runtime state shared across handlers.
@@ -62,9 +66,9 @@ type Server struct {
 	// pinsMu serialises the non-atomic Load->mutate->Save pin cycle.
 	pinsMu sync.Mutex
 
-	// thumbs caches thumbnail status/URLs and image bytes by component version
-	// id, shared across all clients. warmSem bounds background image prefetches
-	// kicked off from the classify probe.
+	// thumbs caches thumbnail status/URLs and image bytes by model id, shared
+	// across all clients. warmSem bounds background image prefetches kicked
+	// off when a thumbnail's status turns SUCCESS.
 	thumbs  *thumbCache
 	warmSem chan struct{}
 }
@@ -162,7 +166,14 @@ func Run(opts Options) error {
 			logger.Info("reachable on the LAN", "url", u)
 		}
 
-		reason, err := s.serveUntil(ctx, srv)
+		// Open the UI in the default browser after the first successful bind
+		// only; a runtime port change rebinds without opening another tab.
+		var onListening func()
+		if prevAddr == "" && !opts.NoBrowser {
+			onListening = func() { s.openBrowser(addr) }
+		}
+
+		reason, err := s.serveUntil(ctx, srv, onListening)
 		if err != nil {
 			if prevAddr == "" {
 				return fmt.Errorf("http server: %w", err) // initial bind failed → fatal
@@ -191,13 +202,22 @@ func Run(opts Options) error {
 }
 
 // serveUntil runs srv until the lifecycle context is cancelled (shutdown) or a
-// restart is requested, draining connections gracefully in both cases. A
-// ListenAndServe failure (e.g. the port is already in use) is returned as a
-// terminal error.
-func (s *Server) serveUntil(ctx context.Context, srv *http.Server) (serveReason, error) {
+// restart is requested, draining connections gracefully in both cases. A bind
+// failure (e.g. the port is already in use) is returned as a terminal error.
+// onListening, when non-nil, runs once the listener is bound — so anything it
+// points at the server finds it accepting connections.
+func (s *Server) serveUntil(ctx context.Context, srv *http.Server, onListening func()) (serveReason, error) {
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return reasonShutdown, err
+	}
+	if onListening != nil {
+		onListening()
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
-		err := srv.ListenAndServe()
+		err := srv.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
@@ -321,6 +341,31 @@ func lanURLs(addr string) []string {
 		}
 	}
 	return urls
+}
+
+// browserURL is the address to open locally for a bind address: a wildcard or
+// loopback bind is reached via localhost; a specific host is used as given.
+func browserURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://" + addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "localhost"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/"
+}
+
+// openBrowser opens the web UI in the default system browser. Failure (no
+// desktop session, no opener installed) is logged, not fatal: the startup log
+// already lists the URLs to open by hand.
+func (s *Server) openBrowser(addr string) {
+	u := browserURL(addr)
+	if err := auth.OpenBrowser(u); err != nil {
+		s.logger.Warn("could not open the browser; open the URL by hand", "url", u, "err", err)
+		return
+	}
+	s.logger.Info("opened the web UI in the default browser", "url", u)
 }
 
 // warnOpenNetwork emits a visible warning when the server is bound to a

@@ -6,11 +6,11 @@ import (
 	"github.com/schneik80/FusionDataCLI/api"
 )
 
-// handleProperties -> api.GetPhysicalProperties (query: cvId). Returns the
-// component version's mass/geometry properties. Generation is async, so the
+// handleProperties -> api.GetPhysicalProperties (query: modelId). Returns the
+// design model's mass/geometry properties. Generation is async, so the
 // frontend polls while the status is not yet COMPLETED.
 func (s *Server) handleProperties(w http.ResponseWriter, r *http.Request) {
-	cvID, ok := reqParam(w, r, "cvId")
+	modelID, ok := reqParam(w, r, "modelId")
 	if !ok {
 		return
 	}
@@ -20,7 +20,7 @@ func (s *Server) handleProperties(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	pp, err := api.GetPhysicalProperties(ctx, token, cvID)
+	pp, err := api.GetPhysicalProperties(ctx, token, modelID)
 	if err != nil {
 		s.fail(w, r, err)
 		return

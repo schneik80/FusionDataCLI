@@ -34,7 +34,9 @@ export interface Item {
   altId?: string
   webUrl?: string
   isContainer: boolean
-  componentVersionId?: string
+  // The design's root model id. Item lists leave it empty; the classify pages
+  // and the item details supply it.
+  modelId?: string
   subtype?: string // "assembly" | "part" | "dwg" | "template" | ""
 }
 
@@ -67,7 +69,7 @@ export interface Details {
   partDesc?: string
   material?: string
   isMilestone: boolean
-  rootComponentVersionId?: string
+  rootModelId?: string
   versions: VersionSummary[]
 }
 
@@ -78,7 +80,7 @@ export interface Thumbnail {
   signedUrl?: string
 }
 
-// Measure / PhysicalProperties mirror the v2 physical-properties DTOs.
+// Measure / PhysicalProperties mirror the physical-properties DTOs.
 // status is "COMPLETED" | "FAILED" | (computing).
 export interface Measure {
   display?: string
@@ -105,6 +107,10 @@ export interface ComponentRef {
   designItemId?: string
   designItemName?: string
   fusionWebUrl?: string
+  // Where Used rows only: "design" | "configured" | "unknown", and "direct"
+  // once the row is confirmed as a direct parent (empty = unconfirmed).
+  kind?: string
+  relation?: string
 }
 
 export interface DrawingRef {
@@ -130,9 +136,17 @@ export interface Location {
 }
 
 export interface Classify {
-  componentVersionId: string
+  itemId: string
+  modelId: string
   isAssembly: boolean
   subtype: string // "assembly" | "part"
+}
+
+// ClassifyPage is one page of a container's design tags; next is the cursor
+// for the following page, absent when the container is done.
+export interface ClassifyPage {
+  rows: Classify[]
+  next?: string
 }
 
 // Pin mirrors pins.Pin (snake_case json tags, unlike the camelCase DTOs).

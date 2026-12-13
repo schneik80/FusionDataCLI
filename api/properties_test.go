@@ -16,11 +16,11 @@ func measureJSON(value, units string) map[string]any {
 
 func TestGetPhysicalProperties_Completed(t *testing.T) {
 	srv := testutil.GraphQLServer(t, func(req testutil.GraphQLRequest) testutil.GraphQLResponse {
-		if v, _ := req.Variables["cv"].(string); v != "cv-1" {
-			t.Errorf("Variables[cv] = %v, want cv-1", req.Variables["cv"])
+		if v, _ := req.Variables["modelId"].(string); v != "model-1" {
+			t.Errorf("Variables[modelId] = %v, want model-1", req.Variables["modelId"])
 		}
 		return testutil.GraphQLResponse{Data: map[string]any{
-			"componentVersion": map[string]any{
+			"model": map[string]any{
 				"physicalProperties": map[string]any{
 					"status":  "COMPLETED",
 					"area":    measureJSON("12.5", "cm^2"),
@@ -38,7 +38,7 @@ func TestGetPhysicalProperties_Completed(t *testing.T) {
 	})
 	swapEndpoint(t, srv.URL)
 
-	pp, err := GetPhysicalProperties(context.Background(), "tok", "cv-1")
+	pp, err := GetPhysicalProperties(context.Background(), "tok", "model-1")
 	if err != nil {
 		t.Fatalf("GetPhysicalProperties: %v", err)
 	}
@@ -56,12 +56,12 @@ func TestGetPhysicalProperties_Completed(t *testing.T) {
 func TestGetPhysicalProperties_NullMapsToFailed(t *testing.T) {
 	srv := testutil.GraphQLServer(t, func(req testutil.GraphQLRequest) testutil.GraphQLResponse {
 		return testutil.GraphQLResponse{Data: map[string]any{
-			"componentVersion": map[string]any{"physicalProperties": nil},
+			"model": map[string]any{"physicalProperties": nil},
 		}}
 	})
 	swapEndpoint(t, srv.URL)
 
-	pp, err := GetPhysicalProperties(context.Background(), "tok", "cv-1")
+	pp, err := GetPhysicalProperties(context.Background(), "tok", "model-1")
 	if err != nil {
 		t.Fatalf("GetPhysicalProperties: %v", err)
 	}

@@ -9,7 +9,6 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
-import { useClassify } from '../api/queries'
 import type { Item } from '../api/types'
 import { isPinnable } from '../state/pins'
 import { iconForItem, typeTag } from './icons'
@@ -20,8 +19,6 @@ interface ItemRowProps {
   onClick: () => void
   pinned: boolean
   onTogglePin?: (item: Item) => void
-  /** when true, designs without a subtype fetch a classify refinement */
-  classifyEnabled?: boolean
 }
 
 export function ItemRow({
@@ -30,19 +27,11 @@ export function ItemRow({
   onClick,
   pinned,
   onTogglePin,
-  classifyEnabled,
 }: ItemRowProps) {
-  // Refine an unclassified design's icon to assembly/part. The query is
-  // disabled (cvId undefined) for every other row.
-  const cvId =
-    classifyEnabled && item.kind === 'design' && !item.subtype
-      ? item.componentVersionId
-      : undefined
-  const classify = useClassify(cvId)
-  const display: Item = {
-    ...item,
-    subtype: item.subtype || classify.data?.subtype,
-  }
+  // A design's assembly/part subtype arrives on the item once its container's
+  // classification page lands (see ContentsColumn); until then it shows the
+  // generic design icon.
+  const display = item
 
   const tag = typeTag(display)
   const showStar = !!onTogglePin && isPinnable(item.kind)

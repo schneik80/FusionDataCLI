@@ -100,7 +100,10 @@ func (s *Server) handleProjectContents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleFolderContents -> api.GetItems (query: hubId, folderId).
+// handleFolderContents -> api.GetSubFolders + api.GetItems (query: hubId,
+// folderId). itemsByFolder lists documents only, so a folder's sub-folders
+// come from a second query; both run concurrently and folders are listed
+// first, the way a project root is.
 func (s *Server) handleFolderContents(w http.ResponseWriter, r *http.Request) {
 	hubID, ok := reqParam(w, r, "hubId")
 	if !ok {
@@ -116,12 +119,30 @@ func (s *Server) handleFolderContents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, err := api.GetItems(ctx, token, hubID, folderID)
-	if err != nil {
-		s.fail(w, r, err)
+	var (
+		folders, items []api.NavItem
+		ferr, ierr     error
+		wg             sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		folders, ferr = api.GetSubFolders(ctx, token, hubID, folderID)
+	}()
+	go func() {
+		defer wg.Done()
+		items, ierr = api.GetItems(ctx, token, hubID, folderID)
+	}()
+	wg.Wait()
+	if ferr != nil {
+		s.fail(w, r, ferr)
 		return
 	}
-	writeJSON(w, http.StatusOK, itemDTOs(items))
+	if ierr != nil {
+		s.fail(w, r, ierr)
+		return
+	}
+	writeJSON(w, http.StatusOK, itemDTOs(append(folders, items...)))
 }
 
 // handleItemDetails -> api.GetItemDetails (query: hubId, itemId).
